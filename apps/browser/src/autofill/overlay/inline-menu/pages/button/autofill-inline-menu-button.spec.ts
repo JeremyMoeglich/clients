@@ -63,6 +63,56 @@ describe("AutofillInlineMenuButton", () => {
     });
   });
 
+  describe("staying loaded between the times the inline menu is shown", () => {
+    it("lets the page that holds it know once it is ready", async () => {
+      postWindowMessage(createInitAutofillInlineMenuButtonMessageMock({ portKey }));
+      await flushPromises();
+
+      expect(globalThis.parent.postMessage).toHaveBeenCalledWith(
+        { command: "autofillInlineMenuPageReady", portKey, token: "test-token" },
+        expectedOrigin,
+      );
+    });
+
+    it("sets itself up once and only takes on what changed when it is shown again", async () => {
+      postWindowMessage(
+        createInitAutofillInlineMenuButtonMessageMock({
+          authStatus: AuthenticationStatus.Locked,
+          portKey,
+        }),
+      );
+      await flushPromises();
+      const buttonElement = autofillInlineMenuButton["buttonElement"];
+      const stylesheetLink = autofillInlineMenuButton["shadowDom"].querySelector("link");
+      (globalThis.parent.postMessage as jest.Mock).mockClear();
+
+      postWindowMessage(
+        createInitAutofillInlineMenuButtonMessageMock({
+          authStatus: AuthenticationStatus.Unlocked,
+          portKey: "secondPortKey",
+        }),
+      );
+      await flushPromises();
+
+      expect(autofillInlineMenuButton["shadowDom"].querySelectorAll("link")).toHaveLength(1);
+      expect(autofillInlineMenuButton["shadowDom"].querySelector("link")).toBe(stylesheetLink);
+      expect(autofillInlineMenuButton["shadowDom"].querySelectorAll("button")).toHaveLength(1);
+      expect(buttonElement.querySelector("svg")).toBe(autofillInlineMenuButton["logoIconElement"]);
+      expect(globalThis.parent.postMessage).toHaveBeenCalledWith(
+        { command: "autofillInlineMenuPageReady", portKey: "secondPortKey", token: "test-token" },
+        expectedOrigin,
+      );
+
+      buttonElement.click();
+
+      expect(
+        (globalThis.parent.postMessage as jest.Mock).mock.calls.filter(
+          ([message]) => message.command === "autofillInlineMenuButtonClicked",
+        ),
+      ).toHaveLength(1);
+    });
+  });
+
   describe("global event listeners", () => {
     beforeEach(() => {
       postWindowMessage(createInitAutofillInlineMenuButtonMessageMock({ portKey }));

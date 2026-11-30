@@ -16,6 +16,7 @@ export class AutofillInlineMenuButton extends AutofillInlineMenuPageElement {
   private readonly buttonElement: HTMLButtonElement;
   private readonly logoIconElement: HTMLElement;
   private readonly logoLockedIconElement: HTMLElement;
+  private isPageBuilt = false;
   private readonly inlineMenuButtonWindowMessageHandlers: AutofillInlineMenuButtonWindowMessageHandlers =
     {
       initAutofillInlineMenuButton: ({ message }) => this.initAutofillInlineMenuButton(message),
@@ -53,6 +54,20 @@ export class AutofillInlineMenuButton extends AutofillInlineMenuPageElement {
     translations,
     portKey,
   }: InitAutofillInlineMenuButtonMessage) {
+    // The page stays loaded while the inline menu is closed. All that changes from one
+    // time it is shown to the next is what it is told here.
+    if (this.isPageBuilt) {
+      this.setInlineMenuPageSession("button", translations, portKey);
+      this.buttonElement.setAttribute(
+        "aria-label",
+        this.getTranslation("toggleBitwardenVaultOverlay"),
+      );
+      this.updateAuthStatus(authStatus);
+      this.postMessageToParent({ command: "autofillInlineMenuPageReady" });
+      return;
+    }
+
+    this.isPageBuilt = true;
     const linkElement = await this.initAutofillInlineMenuPage(
       "button",
       styleSheetUrl,
@@ -71,6 +86,7 @@ export class AutofillInlineMenuButton extends AutofillInlineMenuPageElement {
     this.updateAuthStatus(authStatus);
 
     this.shadowDom.append(linkElement, this.buttonElement);
+    this.postMessageToParent({ command: "autofillInlineMenuPageReady" });
   }
 
   /**

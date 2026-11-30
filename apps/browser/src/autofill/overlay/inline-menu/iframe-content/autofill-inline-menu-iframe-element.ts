@@ -71,6 +71,41 @@ export class AutofillInlineMenuIframeElement {
   }
 
   /**
+   * Opens the inline menu element, presenting what the background script has for it.
+   */
+  open() {
+    this.autofillInlineMenuIframeService?.open();
+  }
+
+  /**
+   * Closes the inline menu element. Its iframe stays loaded for the next time it opens.
+   */
+  close() {
+    this.autofillInlineMenuIframeService?.close();
+  }
+
+  /**
+   * Identifies whether the inline menu element is open or about to be.
+   */
+  isOpen(): boolean {
+    return this.autofillInlineMenuIframeService?.getIsOpen() ?? false;
+  }
+
+  /**
+   * Identifies whether the element holds a connection that has gone stale.
+   */
+  hasStaleConnection(): boolean {
+    return this.autofillInlineMenuIframeService?.hasStaleConnection() ?? false;
+  }
+
+  /**
+   * The bounds that the iframe currently takes up within the page.
+   */
+  getIframeRect(): DOMRect | null {
+    return this.autofillInlineMenuIframeService?.getIframeRect() ?? null;
+  }
+
+  /**
    * Cleans up the iframe service to prevent memory leaks.
    */
   destroy() {

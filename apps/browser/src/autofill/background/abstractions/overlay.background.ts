@@ -46,7 +46,33 @@ export type FocusedFieldData = {
   showPasskeys?: boolean;
   focusedFieldForm?: string;
   focusedFieldOpid?: string;
+  /**
+   * The username that the form of the focused field already holds, for a field that does
+   * not take the username itself. Tells the inline menu which account is being signed in to.
+   */
+  usernameHint?: string;
+  /** Identifies whether the focused field is one that takes the password of a login. */
+  isPasswordField?: boolean;
 };
+
+export type InlineMenuCiphersSource = {
+  tabId: TabId;
+  url: string;
+};
+
+export type InlineMenuListAnchor = {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+};
+
+export type InlineMenuListState = {
+  itemCount: number;
+  hasSelection: boolean;
+};
+
+export type InlineMenuKeyboardCommand = "ArrowDown" | "ArrowUp" | "Enter";
 
 export type InlineMenuElementPosition = {
   top: number;
@@ -153,6 +179,9 @@ export type OverlayBackgroundExtensionMessage = {
   focusedFieldData?: FocusedFieldData;
   allFieldsRect?: AutofillField[];
   isOpeningFullInlineMenu?: boolean;
+  filterQuery?: string | null;
+  key?: InlineMenuKeyboardCommand;
+  listState?: InlineMenuListState;
   styles?: Partial<CSSStyleDeclaration>;
   iframeSrc?: string;
   iframeTargetedFields?: { selector: string; fieldType: string; formCategory?: string }[];
@@ -200,6 +229,8 @@ export type InlineMenuCipherData = {
     totpField?: boolean;
     totpCodeTimeInterval?: number;
     username?: string;
+    /** Identifies whether the login has a password to fill. */
+    hasPassword?: boolean;
     passkey: {
       rpName: string;
       userName: string;
@@ -248,6 +279,12 @@ export type OverlayBackgroundExtensionMessageHandlers = {
   checkIsFieldCurrentlyFilling: () => boolean;
   getAutofillInlineMenuVisibility: () => void;
   openAutofillInlineMenu: ({ message, sender }: BackgroundOnMessageHandlerParams) => Promise<void>;
+  updateInlineMenuFilterQuery: ({ message, sender }: BackgroundOnMessageHandlerParams) => void;
+  prepareAutofillInlineMenuForTab: ({ sender }: BackgroundOnMessageHandlerParams) => void;
+  autofillInlineMenuKeyboardCommand: ({
+    message,
+    sender,
+  }: BackgroundOnMessageHandlerParams) => void;
   getInlineMenuCardsVisibility: () => void;
   getInlineMenuIdentitiesVisibility: () => void;
   getInlineMenuSshKeysVisibility: () => void;
@@ -292,6 +329,7 @@ export type InlineMenuButtonPortMessageHandlers = {
   autofillInlineMenuBlurred: () => void;
   redirectAutofillInlineMenuFocusOut: ({ message, port }: PortOnMessageHandlerParams) => void;
   updateAutofillInlineMenuColorScheme: () => void;
+  autofillInlineMenuPageReady: ({ port }: PortConnectionParam) => void;
 };
 
 export type InlineMenuListPortMessageHandlers = {
@@ -304,9 +342,11 @@ export type InlineMenuListPortMessageHandlers = {
   viewSelectedCipher: ({ message, port }: PortOnMessageHandlerParams) => void;
   redirectAutofillInlineMenuFocusOut: ({ message, port }: PortOnMessageHandlerParams) => void;
   updateAutofillInlineMenuListHeight: ({ message, port }: PortOnMessageHandlerParams) => void;
+  updateAutofillInlineMenuListState: ({ message, port }: PortOnMessageHandlerParams) => void;
   refreshGeneratedPassword: () => Promise<void>;
   fillGeneratedPassword: ({ port }: PortConnectionParam) => Promise<void>;
   refreshOverlayCiphers: () => Promise<void>;
+  autofillInlineMenuPageReady: ({ port }: PortConnectionParam) => void;
 };
 
 export interface OverlayBackground {

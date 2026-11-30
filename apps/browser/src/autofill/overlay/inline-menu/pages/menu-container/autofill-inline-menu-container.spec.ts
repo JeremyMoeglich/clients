@@ -10,14 +10,181 @@ describe("AutofillInlineMenuContainer", () => {
   const iframeUrl = `${extensionOrigin}/overlay/menu-list.html`;
   const pageTitle = "Example";
   let autofillInlineMenuContainer: AutofillInlineMenuContainer;
+  let connectedPort: chrome.runtime.Port;
+
+  const createContainer = () => {
+    // A container keeps listening for as long as its page exists, which in these tests
+    // would have the one of an earlier test respond to the messages of a later one.
+    if (autofillInlineMenuContainer) {
+      globalThis.removeEventListener("message", autofillInlineMenuContainer["handleWindowMessage"]);
+    }
+    autofillInlineMenuContainer = new AutofillInlineMenuContainer();
+  };
 
   beforeEach(() => {
-    jest.spyOn(chrome.runtime, "getURL").mockReturnValue(`${extensionOrigin}/`);
-    autofillInlineMenuContainer = new AutofillInlineMenuContainer();
+    jest
+      .spyOn(chrome.runtime, "getURL")
+      .mockImplementation((path = "") => `${extensionOrigin}/${path}`);
+    connectedPort = createPortSpyMock(AutofillOverlayPort.ListMessageConnector);
+    (chrome.runtime.connect as jest.Mock).mockReturnValue(connectedPort);
+    globalThis.location.hash = "";
+    globalThis.document.body.innerHTML = "";
+    createContainer();
   });
 
   afterEach(() => {
+    globalThis.location.hash = "";
     jest.clearAllMocks();
+  });
+
+  describe("loading the inline menu page ahead of time", () => {
+    it("does not load a page when the container is not told which one it holds", () => {
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeNull();
+      expect(globalThis.document.querySelector("iframe")).toBeNull();
+    });
+
+    it.each([
+      ["#list", "overlay/menu-list.html"],
+      ["#button", "overlay/menu-button.html"],
+    ])("loads the page named by the %s fragment as soon as it is created", (hash, page) => {
+      globalThis.location.hash = hash;
+
+      createContainer();
+
+      const iframe = autofillInlineMenuContainer["inlineMenuPageIframe"];
+      expect(iframe.getAttribute("src")).toBe(`${extensionOrigin}/${page}`);
+      expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+      expect(iframe.isConnected).toBe(true);
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
+    });
+
+    it("ignores a fragment that does not name an inline menu page", () => {
+      globalThis.location.hash = "#popup/index.html";
+
+      createContainer();
+
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeNull();
+    });
+
+    it("initializes a page that was loaded ahead of time without loading it again", () => {
+      globalThis.location.hash = "#list";
+      createContainer();
+      const iframe = autofillInlineMenuContainer["inlineMenuPageIframe"];
+      jest.spyOn(iframe.contentWindow, "postMessage");
+      iframe.dispatchEvent(new Event("load"));
+      const message = {
+        command: "initAutofillInlineMenuList",
+        iframeUrl,
+        pageTitle,
+        portKey,
+        portName: AutofillOverlayPort.ListMessageConnector,
+      };
+
+      postWindowMessage(message, extensionOrigin);
+
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBe(iframe);
+      expect(globalThis.document.querySelectorAll("iframe")).toHaveLength(1);
+      expect(iframe.getAttribute("title")).toBe(pageTitle);
+      expect(chrome.runtime.connect).toHaveBeenCalledWith({ name: message.portName });
+      expect(iframe.contentWindow.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ ...message, token: expect.any(String) }),
+        "*",
+      );
+    });
+
+    it("holds the initialization back until a page that is still loading has loaded", () => {
+      globalThis.location.hash = "#list";
+      createContainer();
+      const iframe = autofillInlineMenuContainer["inlineMenuPageIframe"];
+      jest.spyOn(iframe.contentWindow, "postMessage");
+      const message = {
+        command: "initAutofillInlineMenuList",
+        iframeUrl,
+        pageTitle,
+        portKey,
+        portName: AutofillOverlayPort.ListMessageConnector,
+      };
+
+      postWindowMessage(message, extensionOrigin);
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
+
+      iframe.dispatchEvent(new Event("load"));
+
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(1);
+      expect(iframe.contentWindow.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ ...message, token: expect.any(String) }),
+        "*",
+      );
+    });
+  });
+
+  describe("opening the inline menu more than once", () => {
+    const message = {
+      command: "initAutofillInlineMenuList",
+      iframeUrl,
+      pageTitle,
+      portKey,
+      portName: AutofillOverlayPort.ListMessageConnector,
+    };
+    let iframe: HTMLIFrameElement;
+
+    beforeEach(() => {
+      postWindowMessage(message, extensionOrigin);
+      iframe = autofillInlineMenuContainer["inlineMenuPageIframe"];
+      jest.spyOn(iframe.contentWindow, "postMessage");
+      iframe.dispatchEvent(new Event("load"));
+    });
+
+    it("initializes the page again over a connection of its own", () => {
+      const secondPort = createPortSpyMock(AutofillOverlayPort.ListMessageConnector);
+      (chrome.runtime.connect as jest.Mock).mockReturnValue(secondPort);
+
+      postWindowMessage({ ...message, portKey: "secondPortKey" }, extensionOrigin);
+
+      expect(connectedPort.disconnect).toHaveBeenCalled();
+      expect(autofillInlineMenuContainer["port"]).toBe(secondPort);
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBe(iframe);
+      expect(iframe.contentWindow.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ portKey: "secondPortKey", token: expect.any(String) }),
+        "*",
+      );
+    });
+
+    it("has the page let go of what it shows and disconnects when the inline menu closes", () => {
+      postWindowMessage({ command: "resetAutofillInlineMenuPage", portKey });
+
+      expect(iframe.contentWindow.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          command: "resetAutofillInlineMenuPage",
+          token: expect.any(String),
+        }),
+        "*",
+      );
+      expect(connectedPort.disconnect).toHaveBeenCalled();
+      expect(autofillInlineMenuContainer["port"]).toBeNull();
+    });
+
+    it("does not take a closure from the inline menu page itself", () => {
+      const token = autofillInlineMenuContainer["token"];
+
+      postWindowMessage(
+        { command: "resetAutofillInlineMenuPage", portKey, token },
+        "null",
+        iframe.contentWindow as any,
+      );
+
+      expect(connectedPort.disconnect).not.toHaveBeenCalled();
+      expect(connectedPort.postMessage).not.toHaveBeenCalled();
+    });
+
+    it("lets go of a connection that the background script closed", () => {
+      const handleDisconnect = (connectedPort.onDisconnect.addListener as jest.Mock).mock
+        .calls[0][0];
+
+      handleDisconnect(connectedPort);
+
+      expect(autofillInlineMenuContainer["port"]).toBeNull();
+    });
   });
 
   describe("initializing the inline menu iframe", () => {
@@ -71,10 +238,10 @@ describe("AutofillInlineMenuContainer", () => {
       };
 
       postWindowMessage(invalidIframeUrlMessage, extensionOrigin);
-      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeUndefined();
-      expect(autofillInlineMenuContainer["isInitialized"]).toBe(false);
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeNull();
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
 
-      autofillInlineMenuContainer = new AutofillInlineMenuContainer();
+      createContainer();
 
       const invalidStyleSheetUrlMessage = {
         command: "initAutofillInlineMenuList",
@@ -86,8 +253,8 @@ describe("AutofillInlineMenuContainer", () => {
       };
 
       postWindowMessage(invalidStyleSheetUrlMessage, extensionOrigin);
-      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeUndefined();
-      expect(autofillInlineMenuContainer["isInitialized"]).toBe(false);
+      expect(autofillInlineMenuContainer["inlineMenuPageIframe"]).toBeNull();
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
     });
   });
 

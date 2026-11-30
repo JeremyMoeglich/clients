@@ -31,7 +31,6 @@ import { AutofillSettingsServiceAbstraction } from "@bitwarden/common/autofill/s
 import { DomainSettingsService } from "@bitwarden/common/autofill/services/domain-settings.service";
 import { InlineMenuVisibilitySetting } from "@bitwarden/common/autofill/types";
 import { parseYearMonthExpiry } from "@bitwarden/common/autofill/utils";
-import { FeatureFlag } from "@bitwarden/common/enums/feature-flag.enum";
 import { NeverDomains } from "@bitwarden/common/models/domain/domain-service";
 import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { EnvironmentService } from "@bitwarden/common/platform/abstractions/environment.service";
@@ -99,6 +98,7 @@ import {
   specialCharacterToKeyMap,
 } from "../utils";
 import { trackGeneratedCredential } from "../utils/credential-history-utils";
+import { rankCiphersForUrl } from "../utils/inline-menu-cipher-ranking";
 import { getSubFrameUrlVariations } from "../utils/url-variations";
 
 import {
@@ -115,7 +115,11 @@ import {
   FocusedFieldData,
   InlineMenuButtonPortMessageHandlers,
   InlineMenuCipherData,
+  InlineMenuCiphersSource,
+  InlineMenuKeyboardCommand,
+  InlineMenuListAnchor,
   InlineMenuListPortMessageHandlers,
+  InlineMenuListState,
   InlineMenuPosition,
   NewCardCipherData,
   NewIdentityCipherData,
@@ -133,6 +137,15 @@ import {
   UpdateOverlayCiphersParams,
   PasswordGenerateRequestSource,
 } from "./abstractions/overlay.background";
+
+// The space left between the focused field and the inline menu list, in pixels.
+const inlineMenuListFieldGap = 4;
+/**
+ * The list is kept from sticking out past the focused field where it can be. A field that
+ * is too narrow to read a username in is the exception, as is one wide enough that a list
+ * spanning it would cover more of the page than it needs to.
+ */
+const inlineMenuListWidthBounds = { min: 220, max: 300 } as const;
 
 // Non-login cipher types that are fetched and cached for the inline menu regardless of URL match.
 const nonLoginInlineCipherType: CipherType[] = [
@@ -170,9 +183,21 @@ export class OverlayBackground implements OverlayBackgroundInterface {
   private inlineMenuListPort: chrome.runtime.Port | null = null;
   private inlineMenuListMessageConnectorPort: chrome.runtime.Port | null = null;
   private inlineMenuCiphers: Map<string, CipherView> = new Map();
+  /** The tab and url that the current set of inline menu ciphers was collected for. */
+  private inlineMenuCiphersSource: InlineMenuCiphersSource | null = null;
+  private inlineMenuCiphersUpdateId = 0;
+  private inlineMenuFilterQuery = "";
+  private inlineMenuUsernameHint = "";
+  private inlineMenuFillsPassword = false;
+  private inlineMenuListMaxWidth: number = inlineMenuListWidthBounds.max;
+  /** Set when the user asked for the list directly, rather than it opening on focus. */
+  private isInlineMenuListOpenedExplicitly = false;
+  private inlineMenuListState: InlineMenuListState = { itemCount: 0, hasSelection: false };
   private inlineMenuFido2Credentials: Set<string> = new Set();
   private inlineMenuPageTranslations: Record<string, string> | null = null;
   private inlineMenuPosition: InlineMenuPosition = {};
+  /** The bounds of the focused field within the top frame, which the list is placed against. */
+  private inlineMenuListAnchor: InlineMenuListAnchor | null = null;
   private cardAndIdentityCiphers: Set<CipherView> | null = null;
   private currentInlineMenuCiphersCount: number = 0;
   private currentAddNewItemData: CurrentAddNewItemData | null = null;
@@ -207,8 +232,14 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     getAutofillInlineMenuVisibility: () => this.getInlineMenuVisibility(),
     openAutofillInlineMenu: ({ message, sender }) =>
       this.withSenderTab(sender, () =>
-        this.openInlineMenu(sender, message.isOpeningFullInlineMenu),
+        this.openInlineMenu(sender, message.isOpeningFullInlineMenu, message.filterQuery),
       ),
+    updateInlineMenuFilterQuery: ({ message, sender }) =>
+      void this.withSenderTab(sender, () => this.updateInlineMenuFilterQuery(message, sender)),
+    prepareAutofillInlineMenuForTab: ({ sender }) =>
+      void this.withSenderTab(sender, (tab) => this.prepareInlineMenuForTab(tab)),
+    autofillInlineMenuKeyboardCommand: ({ message, sender }) =>
+      void this.withSenderTab(sender, () => this.handleInlineMenuKeyboardCommand(message, sender)),
     getInlineMenuCardsVisibility: () => this.getInlineMenuCardsVisibility(),
     getInlineMenuIdentitiesVisibility: () => this.getInlineMenuIdentitiesVisibility(),
     getInlineMenuSshKeysVisibility: () => this.getInlineMenuSshKeysVisibility(),
@@ -245,6 +276,7 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     redirectAutofillInlineMenuFocusOut: ({ message, port }) =>
       this.redirectInlineMenuFocusOut(message, port),
     updateAutofillInlineMenuColorScheme: () => this.updateInlineMenuButtonColorScheme(),
+    autofillInlineMenuPageReady: ({ port }) => this.handleInlineMenuPageReady(port),
   };
   private readonly inlineMenuListPortMessageHandlers: InlineMenuListPortMessageHandlers = {
     checkAutofillInlineMenuButtonFocused: ({ port }) =>
@@ -257,9 +289,11 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     redirectAutofillInlineMenuFocusOut: ({ message, port }) =>
       this.redirectInlineMenuFocusOut(message, port),
     updateAutofillInlineMenuListHeight: ({ message }) => this.updateInlineMenuListHeight(message),
+    updateAutofillInlineMenuListState: ({ message }) => this.updateInlineMenuListState(message),
     refreshGeneratedPassword: () => this.updateGeneratedPassword(true),
     fillGeneratedPassword: ({ port }) => this.fillGeneratedPassword(port),
     refreshOverlayCiphers: () => this.updateOverlayCiphers(false),
+    autofillInlineMenuPageReady: ({ port }) => this.handleInlineMenuPageReady(port),
   };
 
   constructor(
@@ -289,10 +323,6 @@ export class OverlayBackground implements OverlayBackgroundInterface {
   ) {
     this.initOverlayEventObservables();
   }
-
-  useLitInlineMenuComponents$ = this.configService.getFeatureFlag$(
-    FeatureFlag.LitInlineMenuComponents,
-  );
 
   /**
    * Sets up the extension message listeners and gets the settings for the
@@ -353,7 +383,7 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       .subscribe((credentials) => this.storeInlineMenuFido2Credentials(credentials));
     this.repositionInlineMenu$
       .pipe(
-        debounceTime(1000),
+        debounceTime(300),
         switchMap((sender) => this.repositionInlineMenu(sender)),
       )
       .subscribe();
@@ -382,14 +412,15 @@ export class OverlayBackground implements OverlayBackgroundInterface {
 
     // Debounce used to update inline menu position
     merge(
-      this.startUpdateInlineMenuPosition$.pipe(debounceTime(150)),
+      this.startUpdateInlineMenuPosition$.pipe(debounceTime(50)),
       this.cancelUpdateInlineMenuPosition$,
     )
       .pipe(switchMap((sender) => this.updateInlineMenuPositionAfterRepositionEvent(sender)))
       .subscribe();
 
-    // FadeIn Observable behavior
-    merge(this.startInlineMenuFadeIn$.pipe(debounceTime(150)), this.cancelInlineMenuFadeIn$)
+    // Reveals the inline menu once it is positioned. The zero length debounce only
+    // collapses the burst of position updates that make up a single open.
+    merge(this.startInlineMenuFadeIn$.pipe(debounceTime(0)), this.cancelInlineMenuFadeIn$)
       .pipe(switchMap((cancelSignal) => this.triggerInlineMenuFadeIn(!!cancelSignal)))
       .subscribe();
 
@@ -477,7 +508,7 @@ export class OverlayBackground implements OverlayBackgroundInterface {
   async updateOverlayCiphers(updateAllCipherTypes = true, refocusField = false) {
     const authStatus = await firstValueFrom(this.authService.activeAccountStatus$);
     if (authStatus === AuthenticationStatus.Unlocked) {
-      this.inlineMenuCiphers = new Map();
+      this.clearInlineMenuCiphers();
       this.updateOverlayCiphers$.next({ updateAllCipherTypes, refocusField });
     }
   }
@@ -528,16 +559,78 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       this.storeInlineMenuFido2Credentials$.next(tabId);
     }
 
-    const ciphersViews = await this.getCipherViews(currentTab, updateAllCipherTypes);
-    for (let cipherIndex = 0; cipherIndex < ciphersViews.length; cipherIndex++) {
-      this.inlineMenuCiphers.set(`inline-menu-cipher-${cipherIndex}`, ciphersViews[cipherIndex]);
+    if (await this.loadInlineMenuCiphers(currentTab, updateAllCipherTypes)) {
+      await this.updateInlineMenuListCiphers(currentTab);
     }
-
-    await this.updateInlineMenuListCiphers(currentTab);
 
     if (refocusField) {
       await BrowserApi.tabSendMessage(currentTab, { command: "focusMostRecentlyFocusedField" });
     }
+  }
+
+  /**
+   * Drops the cached inline menu ciphers along with the record of where they came from.
+   */
+  private clearInlineMenuCiphers() {
+    this.inlineMenuCiphers = new Map();
+    this.inlineMenuCiphersSource = null;
+  }
+
+  /**
+   * Collects the ciphers that match the passed tab and stores them as the inline menu
+   * ciphers. The stored set is swapped in a single step and is tagged with the tab it
+   * was collected for, which keeps a slow lookup for one tab from leaking its results
+   * into the list of another.
+   *
+   * @param tab - The tab to collect the ciphers for
+   * @param updateAllCipherTypes - Identifies credit card and identity cipher types should also be updated
+   * @returns Whether the collected ciphers were stored. False if a newer update superseded this one.
+   */
+  private async loadInlineMenuCiphers(
+    tab: chrome.tabs.Tab,
+    updateAllCipherTypes: boolean,
+  ): Promise<boolean> {
+    const updateId = ++this.inlineMenuCiphersUpdateId;
+    const cipherViews = await this.getCipherViews(tab, updateAllCipherTypes);
+    if (updateId !== this.inlineMenuCiphersUpdateId) {
+      return false;
+    }
+
+    const inlineMenuCiphers = new Map<string, CipherView>();
+    for (let cipherIndex = 0; cipherIndex < cipherViews.length; cipherIndex++) {
+      inlineMenuCiphers.set(`inline-menu-cipher-${cipherIndex}`, cipherViews[cipherIndex]);
+    }
+
+    this.inlineMenuCiphers = inlineMenuCiphers;
+    this.inlineMenuCiphersSource =
+      tab.id !== null && tab.id !== undefined ? { tabId: tab.id, url: tab.url || "" } : null;
+
+    return true;
+  }
+
+  /**
+   * Verifies that the cached inline menu ciphers were collected for the page that is about
+   * to show them, and collects them again if they were not. The cache is otherwise only
+   * refreshed in response to tab events, which do not cover every way a page can come
+   * into view.
+   *
+   * @param tab - The tab that is about to show the inline menu list
+   */
+  private async ensureInlineMenuCiphersMatchTab(tab: chrome.tabs.Tab) {
+    if (tab.id === null || tab.id === undefined || !tab.url?.startsWith("http")) {
+      return;
+    }
+
+    const source = this.inlineMenuCiphersSource;
+    if (source?.tabId === tab.id && source.url === tab.url) {
+      return;
+    }
+
+    if ((await this.getAuthStatus()) !== AuthenticationStatus.Unlocked) {
+      return;
+    }
+
+    await this.loadInlineMenuCiphers(tab, true);
   }
 
   /**
@@ -577,13 +670,16 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       return this.getAllCipherTypeViews(currentTab, activeUserId);
     }
 
-    const cipherViews = (
-      await this.fillCipherPolicy.ciphersForUrl(
-        currentTab.url || "",
-        activeUserId,
-        CipherUse.UserFill,
-      )
-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+    const cipherViews = rankCiphersForUrl(
+      (
+        await this.fillCipherPolicy.ciphersForUrl(
+          currentTab.url || "",
+          activeUserId,
+          CipherUse.UserFill,
+        )
+      ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b)),
+      currentTab.url || "",
+    );
 
     return this.cardAndIdentityCiphers
       ? cipherViews.concat(...this.cardAndIdentityCiphers)
@@ -605,11 +701,19 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     }
 
     this.cardAndIdentityCiphers.clear();
-    const cipherViews = (
-      await this.fillCipherPolicy.ciphersForUrl(currentTab.url || "", userId, CipherUse.UserFill, {
-        includeOtherTypes: [CipherType.Card, CipherType.Identity, CipherType.SshKey],
-      })
-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+    const cipherViews = rankCiphersForUrl(
+      (
+        await this.fillCipherPolicy.ciphersForUrl(
+          currentTab.url || "",
+          userId,
+          CipherUse.UserFill,
+          {
+            includeOtherTypes: [CipherType.Card, CipherType.Identity, CipherType.SshKey],
+          },
+        )
+      ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b)),
+      currentTab.url || "",
+    );
 
     if (!this.cardAndIdentityCiphers) {
       return cipherViews;
@@ -897,17 +1001,22 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     };
 
     if (cipher.type === CipherType.Login) {
-      const totpResponse = cipher.login?.totp
-        ? await firstValueFrom(this.totpService.getCode$(cipher.login.totp))
-        : undefined;
+      // The code is only ever shown on a verification code field, so skip generating one
+      // for every login each time the list opens anywhere else.
+      const totpField = this.isTotpFieldForCurrentField();
+      const totpResponse =
+        totpField && cipher.login?.totp
+          ? await firstValueFrom(this.totpService.getCode$(cipher.login.totp))
+          : undefined;
 
       const fido2Cred = cipher.login.fido2Credentials?.[0];
       const rpName = typeof fido2Cred?.rpName === "string" ? fido2Cred.rpName : undefined;
       const userName = typeof fido2Cred?.userName === "string" ? fido2Cred.userName : undefined;
       inlineMenuData.login = {
         username: cipher.login.username,
+        hasPassword: !!cipher.login.password,
         totp: totpResponse?.code,
-        totpField: this.isTotpFieldForCurrentField(),
+        totpField,
         totpCodeTimeInterval: totpResponse?.period,
         passkey:
           hasPasskey && rpName !== undefined && userName !== undefined
@@ -1415,7 +1524,10 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       return;
     }
 
+    // A list that is open stays open while the user types into the field, so it has to be
+    // put back in place whether or not the field has a value.
     if (
+      !this.inlineMenuListPort &&
       sender.tab &&
       (await this.checkFocusedFieldHasValue(sender.tab)) &&
       (this.checkIsInlineMenuCiphersPopulated(sender) ||
@@ -1465,6 +1577,11 @@ export class OverlayBackground implements OverlayBackgroundInterface {
 
     const pageDetailsForTab = this.pageDetailsForTab[tabId];
     if (!inlineMenuCipherId || !pageDetailsForTab?.size) {
+      return;
+    }
+    // The ids only identify a cipher within the set that was sent to the list. Refuse to
+    // resolve one against a set that was since collected for a different tab.
+    if (this.inlineMenuCiphersSource && this.inlineMenuCiphersSource.tabId !== tabId) {
       return;
     }
     const cipher = this.inlineMenuCiphers.get(inlineMenuCipherId);
@@ -1765,6 +1882,9 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     this.inlineMenuListMessageConnectorPort?.disconnect();
     this.inlineMenuListMessageConnectorPort = null;
     this.isInlineMenuListVisible = false;
+    // Disconnecting from this end does not trigger the disconnect handler, so the frame
+    // of the focused field is told here that the list no longer has anything to act on.
+    this.updateInlineMenuListState({ command: "updateAutofillInlineMenuListState" });
   }
 
   /**
@@ -1871,13 +1991,42 @@ export class OverlayBackground implements OverlayBackgroundInterface {
 
     this.cancelInlineMenuFadeInAndPositionUpdate();
 
+    // A field that was hidden or taken out of the page has no bounds to place the inline
+    // menu against. Showing it regardless would put it in the corner of the page.
+    if (!this.focusedFieldHasBounds()) {
+      this.closeInlineMenu(sender, { forceCloseInlineMenu: true });
+      return;
+    }
+
+    // The tab is told whether its inline menu element is still connected on this end. One
+    // that believes to be open without that being the case has to connect anew.
+    const overlayElementPort =
+      overlayElement === AutofillOverlayElement.Button
+        ? this.inlineMenuButtonPort
+        : this.inlineMenuListPort;
+    const isConnected = overlayElementPort?.sender?.tab?.id === sender.tab.id;
     await BrowserApi.tabSendMessage(
       sender.tab,
-      { command: "appendAutofillInlineMenuToDom", overlayElement },
+      { command: "appendAutofillInlineMenuToDom", overlayElement, isConnected },
       { frameId: 0 },
     );
-    const subFrameOffsetsForTab = this.subFrameOffsetsForTab[focusedTabId];
+
     let subFrameOffsets: SubFrameOffsetData | null = null;
+    // The offsets of a frame are worked out when its fields are collected, and are lost
+    // whenever the background script restarts. Without them the inline menu would be
+    // placed as if the frame sat in the corner of the page, so they are built on demand.
+    if (
+      focusedFrameId > 0 &&
+      this.subFrameOffsetsForTab[focusedTabId]?.get(focusedFrameId) === undefined
+    ) {
+      await this.buildSubFrameOffsets(
+        sender.tab,
+        focusedFrameId,
+        sender.url ?? sender.tab.url ?? "",
+      );
+    }
+
+    const subFrameOffsetsForTab = this.subFrameOffsetsForTab[focusedTabId];
     if (subFrameOffsetsForTab) {
       const focusedFrameOffsets = subFrameOffsetsForTab.get(focusedFrameId);
       // `null` marks offsets invalidated by a reposition and awaiting rebuild. A missing entry
@@ -1900,11 +2049,38 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       return;
     }
 
+    const styles = this.getInlineMenuListPosition(subFrameOffsets);
     this.postMessageToPort(this.inlineMenuListPort, {
       command: "updateAutofillInlineMenuPosition",
-      styles: this.getInlineMenuListPosition(subFrameOffsets),
+      styles,
+      anchor: this.inlineMenuListAnchor,
     });
     this.startInlineMenuFadeIn$.next();
+  }
+
+  /**
+   * Identifies whether the focused field takes up room on the page.
+   */
+  private focusedFieldHasBounds() {
+    const { width, height } = this.focusedFieldData?.focusedFieldRects ?? {};
+    return Number(width) > 0 && Number(height) > 0;
+  }
+
+  /**
+   * Has the top frame of a tab put the inline menu elements in place ahead of a field
+   * being focused. Their iframes take a while to load, which would otherwise be spent
+   * between the field being focused and the inline menu showing up.
+   *
+   * @param tab - The tab that turned out to have a field the inline menu applies to
+   */
+  private async prepareInlineMenuForTab(tab: chrome.tabs.Tab) {
+    if ((await this.getInlineMenuVisibility()) === AutofillOverlayVisibility.Off) {
+      return;
+    }
+
+    BrowserApi.tabSendMessage(tab, { command: "prepareAutofillInlineMenu" }, { frameId: 0 }).catch(
+      (error) => this.logService.error(error),
+    );
   }
 
   /**
@@ -2060,19 +2236,30 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       height === null ||
       height === undefined
     ) {
+      this.inlineMenuListAnchor = null;
       return {};
     }
 
+    // The list sizes itself to its content rather than to the field, so only the anchor
+    // point is decided here. The size it last reported is carried over.
+    const fieldTop = Math.round(top + subFrameTopOffset);
+    const fieldLeft = Math.round(left + subFrameLeftOffset);
+    this.inlineMenuListAnchor = {
+      top: fieldTop,
+      bottom: fieldTop + Math.round(height),
+      left: fieldLeft,
+      right: fieldLeft + Math.round(width),
+    };
+
     const list = {
-      top: Math.round(top + height + subFrameTopOffset),
-      left: Math.round(left + subFrameLeftOffset),
-      height: 0,
-      width: Math.round(width),
+      top: this.inlineMenuListAnchor.bottom + inlineMenuListFieldGap,
+      left: fieldLeft,
+      height: this.inlineMenuPosition.list?.height ?? 0,
+      width: this.inlineMenuPosition.list?.width ?? 0,
     };
     this.inlineMenuPosition.list = list;
 
     return {
-      width: `${list.width}px`,
       top: `${list.top}px`,
       left: `${list.left}px`,
     };
@@ -2460,10 +2647,12 @@ export class OverlayBackground implements OverlayBackgroundInterface {
    *
    * @param sender - The sender of the port message
    * @param isOpeningFullInlineMenu - Identifies whether the full inline menu should be forced open regardless of other states
+   * @param filterQuery - What the user typed into the field while the inline menu was being opened
    */
   private async openInlineMenu(
     sender: chrome.runtime.MessageSender,
     isOpeningFullInlineMenu = false,
+    filterQuery?: string | null,
   ) {
     if (!sender?.tab) {
       return;
@@ -2471,10 +2660,15 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     this.cancelInlineMenuDelayedClose$.next(true);
 
     if (isOpeningFullInlineMenu) {
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.Button);
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.List);
+      this.setInlineMenuListFilter("", true);
+      await this.openInlineMenuButtonAndList(sender);
       return;
     }
+
+    // Focusing a field opens the list unfiltered, and it narrows down once the user types.
+    // Someone who starts typing right away can be ahead of the inline menu opening, in which
+    // case what they typed so far comes along with the request to open it.
+    this.setInlineMenuListFilter(filterQuery || "", false);
 
     if (!(await this.checkFocusedFieldHasValue(sender.tab))) {
       await this.openInlineMenuOnEmptyField(sender);
@@ -2491,8 +2685,7 @@ export class OverlayBackground implements OverlayBackgroundInterface {
    */
   private async openInlineMenuOnEmptyField(sender: chrome.runtime.MessageSender) {
     if ((await this.getInlineMenuVisibility()) === AutofillOverlayVisibility.OnFieldFocus) {
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.Button);
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.List);
+      await this.openInlineMenuButtonAndList(sender);
 
       return;
     }
@@ -2513,8 +2706,18 @@ export class OverlayBackground implements OverlayBackgroundInterface {
    */
   private async openInlineMenuOnFilledField(sender: chrome.runtime.MessageSender) {
     if (sender.tab && (await this.shouldShowSaveLoginInlineMenuList(sender.tab))) {
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.Button);
-      await this.updateInlineMenuPosition(sender, AutofillOverlayElement.List);
+      await this.openInlineMenuButtonAndList(sender);
+      return;
+    }
+
+    // The field can gain its value while the inline menu is still opening, when the user
+    // starts typing right after focusing it. The list is then already narrowing itself down
+    // to what was typed, and must not be closed for the field no longer being empty.
+    if (
+      this.inlineMenuFilterQuery &&
+      (await this.getInlineMenuVisibility()) === AutofillOverlayVisibility.OnFieldFocus
+    ) {
+      await this.openInlineMenuButtonAndList(sender);
       return;
     }
 
@@ -2525,6 +2728,165 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       });
     }
     await this.updateInlineMenuPosition(sender, AutofillOverlayElement.Button);
+  }
+
+  /**
+   * Places the inline menu button and list. The two are independent of one another,
+   * so they are set up side by side rather than one after the other.
+   *
+   * @param sender - The sender of the port message
+   */
+  private async openInlineMenuButtonAndList(sender: chrome.runtime.MessageSender) {
+    await Promise.all([
+      this.updateInlineMenuPosition(sender, AutofillOverlayElement.Button),
+      this.updateInlineMenuPosition(sender, AutofillOverlayElement.List),
+    ]);
+  }
+
+  /**
+   * Stores what the inline menu list should be narrowed down to and passes it on to the
+   * list if it is open.
+   *
+   * @param filterQuery - The text typed into the focused field
+   * @param openedExplicitly - Identifies whether the user asked for the list directly
+   */
+  private setInlineMenuListFilter(filterQuery: string, openedExplicitly: boolean) {
+    // A field that does not take the username can sit in a form that already holds it,
+    // which says which of the logins is the one being signed in to.
+    const usernameHint = this.focusedFieldData?.usernameHint || "";
+    const fillsPassword = !!this.focusedFieldData?.isPasswordField;
+    const maxWidth = this.getInlineMenuListMaxWidth();
+    if (
+      this.inlineMenuFilterQuery === filterQuery &&
+      this.isInlineMenuListOpenedExplicitly === openedExplicitly &&
+      this.inlineMenuUsernameHint === usernameHint &&
+      this.inlineMenuFillsPassword === fillsPassword &&
+      this.inlineMenuListMaxWidth === maxWidth
+    ) {
+      return;
+    }
+
+    this.inlineMenuFilterQuery = filterQuery;
+    this.isInlineMenuListOpenedExplicitly = openedExplicitly;
+    this.inlineMenuUsernameHint = usernameHint;
+    this.inlineMenuFillsPassword = fillsPassword;
+    this.inlineMenuListMaxWidth = maxWidth;
+    this.postMessageToPort(this.inlineMenuListPort, {
+      command: "updateAutofillInlineMenuListFilter",
+      filterQuery,
+      openedExplicitly,
+      usernameHint,
+      fillsPassword,
+      maxWidth,
+    });
+  }
+
+  /**
+   * The most room that the list may take up sideways, which follows the width of the
+   * focused field within set bounds.
+   */
+  private getInlineMenuListMaxWidth() {
+    const fieldWidth = Math.round(Number(this.focusedFieldData?.focusedFieldRects?.width) || 0);
+    if (fieldWidth <= 0) {
+      return inlineMenuListWidthBounds.max;
+    }
+
+    return Math.min(
+      inlineMenuListWidthBounds.max,
+      Math.max(inlineMenuListWidthBounds.min, fieldWidth),
+    );
+  }
+
+  /**
+   * Handles the user typing into the focused field. The list stays open and narrows itself
+   * down to the logins matching what was typed. If the list is not open yet it is opened,
+   * which also covers the field being cleared again.
+   *
+   * @param message - Contains the text typed into the focused field
+   * @param sender - The sender of the extension message
+   */
+  private async updateInlineMenuFilterQuery(
+    { filterQuery }: OverlayBackgroundExtensionMessage,
+    sender: chrome.runtime.MessageSender,
+  ) {
+    if (
+      !this.focusedFieldData ||
+      !this.senderFrameHasFocusedField(sender) ||
+      this.isFieldCurrentlyFilling
+    ) {
+      return;
+    }
+
+    this.setInlineMenuListFilter(filterQuery ?? "", false);
+    if (this.inlineMenuListPort) {
+      return;
+    }
+
+    if ((await this.getInlineMenuVisibility()) !== AutofillOverlayVisibility.OnFieldFocus) {
+      return;
+    }
+
+    this.cancelInlineMenuDelayedClose$.next(true);
+    await this.openInlineMenuButtonAndList(sender);
+  }
+
+  /**
+   * Passes a key pressed within the focused field on to the inline menu list. This is what
+   * allows the list to be operated with the keyboard while the field keeps the focus.
+   *
+   * @param message - Contains the key that was pressed
+   * @param sender - The sender of the extension message
+   */
+  private handleInlineMenuKeyboardCommand(
+    { key }: OverlayBackgroundExtensionMessage,
+    sender: chrome.runtime.MessageSender,
+  ) {
+    const keyboardCommands: InlineMenuKeyboardCommand[] = ["ArrowDown", "ArrowUp", "Enter"];
+    if (
+      !key ||
+      !keyboardCommands.includes(key) ||
+      !this.isInlineMenuListVisible ||
+      !this.senderFrameHasFocusedField(sender)
+    ) {
+      return;
+    }
+
+    this.cancelInlineMenuDelayedClose$.next(true);
+    this.postMessageToPort(this.inlineMenuListPort, {
+      command: "autofillInlineMenuListKeyboardCommand",
+      key,
+    });
+  }
+
+  /**
+   * Keeps track of what the inline menu list is presenting and relays it to the frame of
+   * the focused field, which uses it to decide whether a key press belongs to the list.
+   *
+   * @param message - Contains the state reported by the inline menu list
+   */
+  private updateInlineMenuListState({ listState }: OverlayBackgroundExtensionMessage) {
+    const itemCount = Number(listState?.itemCount) || 0;
+    const hasSelection = !!listState?.hasSelection && itemCount > 0;
+    if (
+      this.inlineMenuListState.itemCount === itemCount &&
+      this.inlineMenuListState.hasSelection === hasSelection
+    ) {
+      return;
+    }
+
+    this.inlineMenuListState = { itemCount, hasSelection };
+
+    const tabId = this.focusedFieldData?.tabId;
+    const frameId = this.focusedFieldData?.frameId;
+    if (tabId === null || tabId === undefined || frameId === null || frameId === undefined) {
+      return;
+    }
+
+    BrowserApi.tabSendMessage(
+      { id: tabId } as chrome.tabs.Tab,
+      { command: "updateAutofillInlineMenuListState", listState: this.inlineMenuListState },
+      { frameId },
+    ).catch((error) => this.logService.error(error));
   }
 
   /**
@@ -3282,6 +3644,11 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       this.inlineMenuPosition.list.height = parsedHeight;
     }
 
+    const parsedWidth = parseInt(String(message.styles?.width ?? ""), 10);
+    if (this.inlineMenuPosition.list && parsedWidth > 0) {
+      this.inlineMenuPosition.list.width = parsedWidth;
+    }
+
     this.postMessageToPort(this.inlineMenuListPort, {
       command: "updateAutofillInlineMenuPosition",
       styles: message.styles,
@@ -3544,17 +3911,28 @@ export class OverlayBackground implements OverlayBackgroundInterface {
 
     port.onDisconnect.addListener(this.handlePortOnDisconnect);
 
-    const authStatus = await this.getAuthStatus();
+    const senderTab = port.sender.tab;
+    const [authStatus, showAnimations, theme] = await Promise.all([
+      this.getAuthStatus(),
+      firstValueFrom(this.autofillService.enableInlineMenuAnimation$),
+      firstValueFrom(this.themeStateService.selectedTheme$),
+      // The list must never be handed ciphers that were collected for another page.
+      isInlineMenuListPort ? this.ensureInlineMenuCiphersMatchTab(senderTab) : undefined,
+    ]);
     const showInlineMenuAccountCreation = this.shouldShowInlineMenuAccountCreation();
-    const showInlineMenuPasswordGenerator = await this.shouldInitInlineMenuPasswordGenerator(
-      authStatus,
-      isInlineMenuListPort,
-      showInlineMenuAccountCreation,
-    );
-
-    const showSaveLoginMenu =
-      (await this.checkFocusedFieldHasValue(port.sender.tab)) &&
-      (await this.shouldShowSaveLoginInlineMenuList(port.sender.tab));
+    const [showInlineMenuPasswordGenerator, showSaveLoginMenu, ciphers] = isInlineMenuListPort
+      ? await Promise.all([
+          this.shouldInitInlineMenuPasswordGenerator(
+            authStatus,
+            isInlineMenuListPort,
+            showInlineMenuAccountCreation,
+          ),
+          this.checkFocusedFieldHasValue(senderTab).then(
+            (hasValue) => hasValue && this.shouldShowSaveLoginInlineMenuList(senderTab),
+          ),
+          this.getInlineMenuCipherData(),
+        ])
+      : [false, false, null];
 
     const iframeUrl = BrowserApi.getRuntimeURL(
       `overlay/menu-${isInlineMenuListPort ? "list" : "button"}.html`,
@@ -3571,11 +3949,16 @@ export class OverlayBackground implements OverlayBackgroundInterface {
         isInlineMenuListPort ? "bitwardenVault" : "bitwardenOverlayButton",
       ),
       styleSheetUrl,
-      showAnimations: await firstValueFrom(this.autofillService.enableInlineMenuAnimation$),
-      theme: await firstValueFrom(this.themeStateService.selectedTheme$),
+      showAnimations,
+      theme,
       translations: this.getInlineMenuTranslations(),
-      ciphers: isInlineMenuListPort ? await this.getInlineMenuCipherData() : null,
-      portKey: this.portKeyForTab[port.sender.tab.id],
+      ciphers,
+      filterQuery: isInlineMenuListPort ? this.inlineMenuFilterQuery : undefined,
+      openedExplicitly: isInlineMenuListPort ? this.isInlineMenuListOpenedExplicitly : undefined,
+      usernameHint: isInlineMenuListPort ? this.inlineMenuUsernameHint : undefined,
+      fillsPassword: isInlineMenuListPort ? this.inlineMenuFillsPassword : undefined,
+      maxWidth: isInlineMenuListPort ? this.inlineMenuListMaxWidth : undefined,
+      portKey: this.portKeyForTab[senderTab.id],
       portName: isInlineMenuListPort
         ? AutofillOverlayPort.ListMessageConnector
         : AutofillOverlayPort.ButtonMessageConnector,
@@ -3586,9 +3969,6 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       showInlineMenuAccountCreation,
       authStatus,
       extensionOrigin,
-      useLitComponents: isInlineMenuListPort
-        ? await firstValueFrom(this.useLitInlineMenuComponents$)
-        : undefined,
     });
     if (port.sender) {
       this.updateInlineMenuPosition(
@@ -3618,47 +3998,75 @@ export class OverlayBackground implements OverlayBackgroundInterface {
   };
 
   /**
-   * Stores the connected overlay port and sets up any existing ports to be disconnected.
+   * Stores the connected overlay port, taking the place of the one that was there before.
    *
    * @param port - The port to store
    */
   private storeOverlayPort(port: chrome.runtime.Port) {
     if (port.name === AutofillOverlayPort.List) {
-      this.storeExpiredOverlayPort(this.inlineMenuListPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuListPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuListMessageConnectorPort);
+      this.inlineMenuListMessageConnectorPort = null;
       this.inlineMenuListPort = port;
       return;
     }
 
     if (port.name === AutofillOverlayPort.Button) {
-      this.storeExpiredOverlayPort(this.inlineMenuButtonPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuButtonPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuButtonMessageConnectorPort);
+      this.inlineMenuButtonMessageConnectorPort = null;
       this.inlineMenuButtonPort = port;
       return;
     }
 
     if (port.name === AutofillOverlayPort.ButtonMessageConnector) {
-      this.storeExpiredOverlayPort(this.inlineMenuButtonMessageConnectorPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuButtonMessageConnectorPort);
       this.inlineMenuButtonMessageConnectorPort = port;
       return;
     }
 
     if (port.name === AutofillOverlayPort.ListMessageConnector) {
-      this.storeExpiredOverlayPort(this.inlineMenuListMessageConnectorPort);
+      this.disconnectReplacedOverlayPort(this.inlineMenuListMessageConnectorPort);
       this.inlineMenuListMessageConnectorPort = port;
       return;
     }
   }
 
   /**
-   * When registering a new connection, we want to ensure that the port is disconnected.
-   * This method places an existing port in the expiredPorts array to be disconnected
-   * at a later time.
+   * Disconnects a port that is being replaced by a new connection. The inline menu elements
+   * stay in the page between the times that they are shown, and go by whether they are
+   * connected to tell if they are open. The element on the other end of a port that was
+   * left connected, in another tab for one, would hold on to the belief that it is open
+   * and never connect again.
    *
-   * @param port - The port to store in the expiredPorts array
+   * @param port - The port that is being replaced
    */
-  private storeExpiredOverlayPort(port: chrome.runtime.Port | null) {
-    if (port) {
-      this.expiredPorts.push(port);
+  private disconnectReplacedOverlayPort(port: chrome.runtime.Port | null) {
+    if (!port) {
+      return;
     }
+
+    try {
+      port.disconnect();
+    } catch (error) {
+      this.logService.error(error);
+    }
+  }
+
+  /**
+   * Passes on to the inline menu element that the page within it is up and running. The
+   * element stays in the page while the inline menu is closed, in which time the page
+   * within it can be lost without the element having a way of telling.
+   *
+   * @param port - The port of the page that reported in
+   */
+  private handleInlineMenuPageReady(port: chrome.runtime.Port) {
+    this.postMessageToPort(
+      port.name === AutofillOverlayPort.ListMessageConnector
+        ? this.inlineMenuListPort
+        : this.inlineMenuButtonPort,
+      { command: "autofillInlineMenuPageReady" },
+    );
   }
 
   /**
@@ -3755,11 +4163,25 @@ export class OverlayBackground implements OverlayBackgroundInterface {
    */
   private handlePortOnDisconnect = (port: chrome.runtime.Port) => {
     const updateVisibilityDefaults = { isVisible: false, forceUpdate: true };
+    this.expiredPorts = this.expiredPorts.filter((expiredPort) => expiredPort !== port);
+
+    // The inline menu elements stay in the page between the times that they are shown and
+    // connect anew each time. A connection that was already replaced has nothing left to
+    // clean up, and must not take the one that replaced it down with it.
+    const isCurrentPort =
+      port === this.inlineMenuListPort ||
+      port === this.inlineMenuButtonPort ||
+      (port.name === AutofillOverlayPort.List && !this.inlineMenuListPort) ||
+      (port.name === AutofillOverlayPort.Button && !this.inlineMenuButtonPort);
+    if (!isCurrentPort) {
+      return;
+    }
 
     if (port.name === AutofillOverlayPort.List) {
       this.inlineMenuListPort = null;
       this.inlineMenuListMessageConnectorPort?.disconnect();
       this.inlineMenuListMessageConnectorPort = null;
+      this.updateInlineMenuListState({ command: "updateAutofillInlineMenuListState" });
       if (port.sender) {
         this.updateInlineMenuElementIsVisibleStatus(
           Object.assign(updateVisibilityDefaults, { overlayElement: AutofillOverlayElement.List }),
@@ -3775,7 +4197,9 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       this.inlineMenuButtonMessageConnectorPort = null;
       if (port.sender) {
         this.updateInlineMenuElementIsVisibleStatus(
-          Object.assign(updateVisibilityDefaults, { overlayElement: AutofillOverlayElement.List }),
+          Object.assign(updateVisibilityDefaults, {
+            overlayElement: AutofillOverlayElement.Button,
+          }),
           port.sender,
         );
       }

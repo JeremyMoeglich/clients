@@ -1,6 +1,9 @@
+import { InlineMenuListAnchor } from "../../../background/abstractions/overlay.background";
+
 export type AutofillInlineMenuIframeExtensionMessage = {
   command: string;
   styles?: Partial<CSSStyleDeclaration>;
+  anchor?: InlineMenuListAnchor | null;
   theme?: string;
   portKey?: string;
   generatedPassword?: string;
@@ -26,6 +29,7 @@ export type BackgroundPortMessageHandlers = {
   }: AutofillInlineMenuIframeExtensionMessageParam) => void;
   updateAutofillInlineMenuColorScheme: () => void;
   fadeInAutofillInlineMenuIframe: () => void;
+  autofillInlineMenuPageReady: () => void;
   updateAutofillInlineMenuGeneratedPassword: ({
     message,
   }: AutofillInlineMenuIframeExtensionMessageParam) => void;
@@ -33,5 +37,10 @@ export type BackgroundPortMessageHandlers = {
 
 export interface AutofillInlineMenuIframeService {
   initMenuIframe(): void;
+  open(): void;
+  close(): void;
+  getIsOpen(): boolean;
+  hasStaleConnection(): boolean;
+  getIframeRect(): DOMRect | null;
   destroy(): void;
 }

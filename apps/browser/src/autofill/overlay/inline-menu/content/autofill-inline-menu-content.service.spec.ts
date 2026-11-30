@@ -19,6 +19,19 @@ describe("AutofillInlineMenuContentService", () => {
   let observeContainerMutationsSpy: jest.SpyInstance;
   const waitForIdleCallback = () =>
     new Promise((resolve) => globalThis.requestIdleCallback(resolve));
+  // Stands in for the iframe of an inline menu element, which is what knows whether the
+  // element is open.
+  const createIframeMock = (isOpen = true) => {
+    const iframeMock = {
+      isOpen: jest.fn(() => isOpen),
+      open: jest.fn(() => (isOpen = true)),
+      close: jest.fn(() => (isOpen = false)),
+      hasStaleConnection: jest.fn(() => false),
+      getIframeRect: jest.fn((): DOMRect | null => null),
+      destroy: jest.fn(),
+    };
+    return iframeMock;
+  };
 
   beforeEach(() => {
     globalThis.document.body.innerHTML = "";
@@ -45,6 +58,8 @@ describe("AutofillInlineMenuContentService", () => {
   });
 
   afterEach(() => {
+    // Keeps the instance of this test from responding to the messages of the next one.
+    autofillInit.destroy();
     jest.clearAllMocks();
 
     Object.defineProperty(document, "activeElement", {
@@ -91,25 +106,6 @@ describe("AutofillInlineMenuContentService", () => {
       sendExtensionMessageSpy.mockResolvedValue(true);
     });
 
-    it("treats a detached button element as not visible so it is re-appended", async () => {
-      const detachedButton = document.createElement("div");
-      autofillInlineMenuContentService["buttonElement"] = detachedButton;
-
-      await expect(autofillInlineMenuContentService["isInlineMenuButtonVisible"]()).resolves.toBe(
-        false,
-      );
-    });
-
-    it("treats a connected, background-visible button element as visible", async () => {
-      const connectedButton = document.createElement("div");
-      document.body.appendChild(connectedButton);
-      autofillInlineMenuContentService["buttonElement"] = connectedButton;
-
-      await expect(autofillInlineMenuContentService["isInlineMenuButtonVisible"]()).resolves.toBe(
-        true,
-      );
-    });
-
     it("treats a detached list element as not visible so it is re-appended", async () => {
       const detachedList = document.createElement("div");
       autofillInlineMenuContentService["listElement"] = detachedList;
@@ -136,23 +132,53 @@ describe("AutofillInlineMenuContentService", () => {
         observeContainerMutationsSpy.mockImplementation();
       });
 
-      it("closes the inline menu button", async () => {
+      it("closes the inline menu button, leaving its element in the page", async () => {
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
           overlayElement: AutofillOverlayElement.Button,
         });
+        const buttonElement = autofillInlineMenuContentService["buttonElement"];
+        expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(true);
 
         sendMockExtensionMessage({
           command: "closeAutofillInlineMenu",
           overlayElement: AutofillOverlayElement.Button,
         });
 
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-          overlayElement: AutofillOverlayElement.Button,
-        });
+        expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(false);
+        expect(buttonElement.isConnected).toBe(true);
+        expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+          "updateAutofillInlineMenuElementIsVisibleStatus",
+          { overlayElement: AutofillOverlayElement.Button, isVisible: false },
+        );
       });
 
-      it("closes the inline menu list", async () => {
+      it("closes the inline menu list, leaving its element in the page", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        const listElement = autofillInlineMenuContentService["listElement"];
+        expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(true);
+
+        sendMockExtensionMessage({
+          command: "closeAutofillInlineMenu",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(false);
+        expect(listElement.isConnected).toBe(true);
+        expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+          "updateAutofillInlineMenuElementIsVisibleStatus",
+          { overlayElement: AutofillOverlayElement.List, isVisible: false },
+        );
+      });
+
+      it("only closes the element that it is asked to close", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.Button,
+        });
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
           overlayElement: AutofillOverlayElement.List,
@@ -163,9 +189,8 @@ describe("AutofillInlineMenuContentService", () => {
           overlayElement: AutofillOverlayElement.List,
         });
 
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-          overlayElement: AutofillOverlayElement.List,
-        });
+        expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(false);
+        expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(true);
       });
 
       it("closes both inline menu elements and removes the body element mutation observer", async () => {
@@ -187,29 +212,37 @@ describe("AutofillInlineMenuContentService", () => {
         });
 
         expect(unobserveContainerElementSpy).toHaveBeenCalled();
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-          overlayElement: AutofillOverlayElement.Button,
-        });
+        expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(false);
+        expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(false);
+      });
 
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
+      it("has nothing to report when the inline menu was not open to begin with", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
           overlayElement: AutofillOverlayElement.List,
         });
+        sendMockExtensionMessage({ command: "closeAutofillInlineMenu" });
+        sendExtensionMessageSpy.mockClear();
+
+        sendMockExtensionMessage({ command: "closeAutofillInlineMenu" });
+
+        expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
       });
     });
 
     describe("appendAutofillInlineMenuToDom message handler", () => {
-      let isInlineMenuButtonVisibleSpy: jest.SpyInstance;
-      let isInlineMenuListVisibleSpy: jest.SpyInstance;
+      const focusFieldWithin = (containerElement: HTMLElement) => {
+        const inputElement = document.createElement("input");
+        containerElement.appendChild(inputElement);
+        Object.defineProperty(document, "activeElement", {
+          value: inputElement,
+          writable: true,
+        });
+      };
 
       beforeEach(() => {
-        isInlineMenuButtonVisibleSpy = jest
-          .spyOn(autofillInlineMenuContentService as any, "isInlineMenuButtonVisible")
-          .mockResolvedValue(true);
-        isInlineMenuListVisibleSpy = jest
-          .spyOn(autofillInlineMenuContentService as any, "isInlineMenuListVisible")
-          .mockResolvedValue(true);
-        jest.spyOn(globalThis.document.body, "appendChild");
         observeContainerMutationsSpy.mockImplementation();
+        autofillInlineMenuContentService.startMonitoring();
       });
 
       describe("creating the inline menu button", () => {
@@ -224,18 +257,17 @@ describe("AutofillInlineMenuContentService", () => {
           expect(autofillInlineMenuContentService["buttonElement"]).toBeInstanceOf(HTMLDivElement);
         });
 
-        it("appends the inline menu button to the DOM if the button is not visible", async () => {
-          isInlineMenuButtonVisibleSpy.mockResolvedValue(false);
-
+        it("places the inline menu button in the page and opens it", async () => {
           sendMockExtensionMessage({
             command: "appendAutofillInlineMenuToDom",
             overlayElement: AutofillOverlayElement.Button,
           });
           await flushPromises();
 
-          expect(globalThis.document.body.appendChild).toHaveBeenCalledWith(
-            autofillInlineMenuContentService["buttonElement"],
-          );
+          const buttonElement = autofillInlineMenuContentService["buttonElement"];
+          expect(buttonElement.parentElement).toBe(globalThis.document.body);
+          expect(buttonElement.getAttribute("popover")).toBe("manual");
+          expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(true);
           expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
             "updateAutofillInlineMenuElementIsVisibleStatus",
             {
@@ -258,18 +290,16 @@ describe("AutofillInlineMenuContentService", () => {
           expect(autofillInlineMenuContentService["listElement"]).toBeInstanceOf(HTMLDivElement);
         });
 
-        it("appends the inline menu list to the DOM if the button is not visible", async () => {
-          isInlineMenuListVisibleSpy.mockResolvedValue(false);
-
+        it("places the inline menu list in the page and opens it", async () => {
           sendMockExtensionMessage({
             command: "appendAutofillInlineMenuToDom",
             overlayElement: AutofillOverlayElement.List,
           });
           await flushPromises();
 
-          expect(globalThis.document.body.appendChild).toHaveBeenCalledWith(
-            autofillInlineMenuContentService["listElement"],
-          );
+          const listElement = autofillInlineMenuContentService["listElement"];
+          expect(listElement.parentElement).toBe(globalThis.document.body);
+          expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(true);
           expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
             "updateAutofillInlineMenuElementIsVisibleStatus",
             {
@@ -280,44 +310,200 @@ describe("AutofillInlineMenuContentService", () => {
         });
       });
 
-      it("appends the inline menu element to a containing `dialog` element if the element is a modal", async () => {
-        isInlineMenuButtonVisibleSpy.mockResolvedValue(false);
-        const dialogElement = document.createElement("dialog");
-        dialogElement.setAttribute("open", "true");
-        jest.spyOn(dialogElement, "matches").mockReturnValue(true);
-        const dialogAppendSpy = jest.spyOn(dialogElement, "appendChild");
-        const inputElement = document.createElement("input");
-        dialogElement.appendChild(inputElement);
-        document.body.appendChild(dialogElement);
-        Object.defineProperty(document, "activeElement", {
-          value: inputElement,
-          writable: true,
+      it("opens an element again without creating or moving it", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
         });
+        const listElement = autofillInlineMenuContentService["listElement"];
+        const listIframe = autofillInlineMenuContentService["listIframe"];
+        sendMockExtensionMessage({
+          command: "closeAutofillInlineMenu",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        // The spy outlives the test that set it up, and so has seen this one place its elements.
+        const insertBeforeSpy = jest.spyOn(globalThis.document.body, "insertBefore").mockClear();
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(autofillInlineMenuContentService["listElement"]).toBe(listElement);
+        expect(autofillInlineMenuContentService["listIframe"]).toBe(listIframe);
+        expect(listIframe.isOpen()).toBe(true);
+        expect(insertBeforeSpy).not.toHaveBeenCalled();
+      });
+
+      it("leaves an element that is already open as it is", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        const openSpy = jest.spyOn(autofillInlineMenuContentService["listIframe"], "open");
+        // The spy outlives the test that set it up, and so has seen this one place its elements.
+        const insertBeforeSpy = jest.spyOn(globalThis.document.body, "insertBefore").mockClear();
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+          isConnected: true,
+        });
+
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(insertBeforeSpy).not.toHaveBeenCalled();
+        expect(sendExtensionMessageSpy).toHaveBeenLastCalledWith(
+          "updateAutofillInlineMenuElementIsVisibleStatus",
+          { overlayElement: AutofillOverlayElement.List, isVisible: true },
+        );
+      });
+
+      it("keeps the button ahead of the list without moving either when both are in place", async () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        // The spy outlives the test that set it up, and so has seen this one place its elements.
+        const insertBeforeSpy = jest.spyOn(globalThis.document.body, "insertBefore").mockClear();
 
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
           overlayElement: AutofillOverlayElement.Button,
         });
-        await flushPromises();
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
 
-        expect(dialogAppendSpy).toHaveBeenCalledWith(
+        expect(insertBeforeSpy).not.toHaveBeenCalled();
+        expect(globalThis.document.body.lastElementChild).toBe(
+          autofillInlineMenuContentService["listElement"],
+        );
+        expect(autofillInlineMenuContentService["listElement"].previousElementSibling).toBe(
           autofillInlineMenuContentService["buttonElement"],
         );
       });
 
-      it("appends the inline menu element to a containing ARIA modal when the focused field is not inside a native dialog", async () => {
-        isInlineMenuButtonVisibleSpy.mockResolvedValue(false);
-        const ariaModalElement = document.createElement("div");
-        ariaModalElement.setAttribute("role", "dialog");
-        ariaModalElement.setAttribute("aria-modal", "true");
-        const ariaModalAppendSpy = jest.spyOn(ariaModalElement, "appendChild");
-        const inputElement = document.createElement("input");
-        ariaModalElement.appendChild(inputElement);
-        document.body.appendChild(ariaModalElement);
-        Object.defineProperty(document, "activeElement", {
-          value: inputElement,
-          writable: true,
+      it("puts an element back that the page took out of the document", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
         });
+        const listElement = autofillInlineMenuContentService["listElement"];
+        const openSpy = jest.spyOn(autofillInlineMenuContentService["listIframe"], "open");
+        listElement.remove();
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(listElement.parentElement).toBe(globalThis.document.body);
+        expect(openSpy).toHaveBeenCalled();
+      });
+
+      it("moves an element to the end of the page when something was placed after it", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        sendMockExtensionMessage({
+          command: "closeAutofillInlineMenu",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        globalThis.document.body.appendChild(document.createElement("div"));
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(globalThis.document.body.lastElementChild).toBe(
+          autofillInlineMenuContentService["listElement"],
+        );
+      });
+
+      it("moves an element with its state intact where the browser is able to", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        sendMockExtensionMessage({
+          command: "closeAutofillInlineMenu",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        globalThis.document.body.appendChild(document.createElement("div"));
+        const moveBefore = jest.fn();
+        (globalThis.document.body as any).moveBefore = moveBefore;
+        // The spy outlives the test that set it up, and so has seen this one place its elements.
+        const insertBeforeSpy = jest.spyOn(globalThis.document.body, "insertBefore").mockClear();
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        delete (globalThis.document.body as any).moveBefore;
+
+        expect(moveBefore).toHaveBeenCalledWith(
+          autofillInlineMenuContentService["listElement"],
+          null,
+        );
+        expect(insertBeforeSpy).not.toHaveBeenCalled();
+      });
+
+      it("connects an element anew when the background does not know of its connection", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        const listIframe = autofillInlineMenuContentService["listIframe"];
+        jest.spyOn(listIframe, "hasStaleConnection").mockReturnValue(true);
+        const closeSpy = jest.spyOn(listIframe, "close");
+        const openSpy = jest.spyOn(listIframe, "open");
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+          isConnected: false,
+        });
+
+        expect(closeSpy).toHaveBeenCalled();
+        expect(openSpy).toHaveBeenCalled();
+        expect(listIframe.isOpen()).toBe(true);
+      });
+
+      it("keeps a connection that the background has yet to learn of", async () => {
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+        const listIframe = autofillInlineMenuContentService["listIframe"];
+        jest.spyOn(listIframe, "hasStaleConnection").mockReturnValue(false);
+        const closeSpy = jest.spyOn(listIframe, "close");
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+          isConnected: false,
+        });
+
+        expect(closeSpy).not.toHaveBeenCalled();
+      });
+
+      it("does not open the inline menu on a page that it was disabled on", async () => {
+        autofillInlineMenuContentService["inlineMenuEnabled"] = false;
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(autofillInlineMenuContentService["listElement"]).toBeUndefined();
+      });
+
+      it("appends the inline menu element to a containing `dialog` element if the element is a modal", async () => {
+        const dialogElement = document.createElement("dialog");
+        dialogElement.setAttribute("open", "true");
+        jest.spyOn(dialogElement, "matches").mockReturnValue(true);
+        document.body.appendChild(dialogElement);
+        focusFieldWithin(dialogElement);
 
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
@@ -325,24 +511,33 @@ describe("AutofillInlineMenuContentService", () => {
         });
         await flushPromises();
 
-        expect(ariaModalAppendSpy).toHaveBeenCalledWith(
-          autofillInlineMenuContentService["buttonElement"],
+        expect(autofillInlineMenuContentService["buttonElement"].parentElement).toBe(dialogElement);
+      });
+
+      it("appends the inline menu element to a containing ARIA modal when the focused field is not inside a native dialog", async () => {
+        const ariaModalElement = document.createElement("div");
+        ariaModalElement.setAttribute("role", "dialog");
+        ariaModalElement.setAttribute("aria-modal", "true");
+        document.body.appendChild(ariaModalElement);
+        focusFieldWithin(ariaModalElement);
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.Button,
+        });
+        await flushPromises();
+
+        expect(autofillInlineMenuContentService["buttonElement"].parentElement).toBe(
+          ariaModalElement,
         );
       });
 
       it("appends the inline menu element to a containing ARIA `alertdialog` modal", async () => {
-        isInlineMenuButtonVisibleSpy.mockResolvedValue(false);
         const ariaModalElement = document.createElement("div");
         ariaModalElement.setAttribute("role", "alertdialog");
         ariaModalElement.setAttribute("aria-modal", "true");
-        const ariaModalAppendSpy = jest.spyOn(ariaModalElement, "appendChild");
-        const inputElement = document.createElement("input");
-        ariaModalElement.appendChild(inputElement);
         document.body.appendChild(ariaModalElement);
-        Object.defineProperty(document, "activeElement", {
-          value: inputElement,
-          writable: true,
-        });
+        focusFieldWithin(ariaModalElement);
 
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
@@ -350,19 +545,13 @@ describe("AutofillInlineMenuContentService", () => {
         });
         await flushPromises();
 
-        expect(ariaModalAppendSpy).toHaveBeenCalledWith(
-          autofillInlineMenuContentService["buttonElement"],
+        expect(autofillInlineMenuContentService["buttonElement"].parentElement).toBe(
+          ariaModalElement,
         );
       });
 
       it("appends the inline menu element to `document.body` when the focused field is not inside a modal", async () => {
-        isInlineMenuButtonVisibleSpy.mockResolvedValue(false);
-        const inputElement = document.createElement("input");
-        document.body.appendChild(inputElement);
-        Object.defineProperty(document, "activeElement", {
-          value: inputElement,
-          writable: true,
-        });
+        focusFieldWithin(document.body);
 
         sendMockExtensionMessage({
           command: "appendAutofillInlineMenuToDom",
@@ -370,9 +559,122 @@ describe("AutofillInlineMenuContentService", () => {
         });
         await flushPromises();
 
-        expect(globalThis.document.body.appendChild).toHaveBeenCalledWith(
-          autofillInlineMenuContentService["buttonElement"],
+        expect(autofillInlineMenuContentService["buttonElement"].parentElement).toBe(
+          globalThis.document.body,
         );
+      });
+
+      it("moves an element that was put in place ahead of time into the modal of the focused field", async () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        const listElement = autofillInlineMenuContentService["listElement"];
+        expect(listElement.parentElement).toBe(globalThis.document.body);
+        const ariaModalElement = document.createElement("div");
+        ariaModalElement.setAttribute("role", "dialog");
+        ariaModalElement.setAttribute("aria-modal", "true");
+        document.body.appendChild(ariaModalElement);
+        focusFieldWithin(ariaModalElement);
+
+        sendMockExtensionMessage({
+          command: "appendAutofillInlineMenuToDom",
+          overlayElement: AutofillOverlayElement.List,
+        });
+
+        expect(listElement.parentElement).toBe(ariaModalElement);
+      });
+    });
+
+    describe("prepareAutofillInlineMenu message handler", () => {
+      const setVisibilityState = (visibilityState: DocumentVisibilityState) =>
+        Object.defineProperty(globalThis.document, "visibilityState", {
+          value: visibilityState,
+          configurable: true,
+        });
+
+      beforeEach(() => {
+        autofillInlineMenuContentService.startMonitoring();
+      });
+
+      afterEach(() => {
+        setVisibilityState("visible");
+      });
+
+      it("puts both elements in the page without opening them", () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+
+        const buttonElement = autofillInlineMenuContentService["buttonElement"];
+        const listElement = autofillInlineMenuContentService["listElement"];
+        expect(buttonElement.parentElement).toBe(globalThis.document.body);
+        expect(listElement.parentElement).toBe(globalThis.document.body);
+        expect(buttonElement.nextElementSibling).toBe(listElement);
+        expect(autofillInlineMenuContentService["buttonIframe"].isOpen()).toBe(false);
+        expect(autofillInlineMenuContentService["listIframe"].isOpen()).toBe(false);
+        expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+        expect(observeContainerMutationsSpy).not.toHaveBeenCalled();
+      });
+
+      it("does nothing when the elements are already in place", () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        const buttonElement = autofillInlineMenuContentService["buttonElement"];
+        const listElement = autofillInlineMenuContentService["listElement"];
+        const appendChildSpy = jest.spyOn(globalThis.document.body, "appendChild");
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+
+        expect(appendChildSpy).not.toHaveBeenCalled();
+        expect(autofillInlineMenuContentService["buttonElement"]).toBe(buttonElement);
+        expect(autofillInlineMenuContentService["listElement"]).toBe(listElement);
+      });
+
+      it("puts the elements back after the page has thrown them out", () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        const listElement = autofillInlineMenuContentService["listElement"];
+        globalThis.document.body.innerHTML = "";
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+
+        expect(autofillInlineMenuContentService["listElement"]).toBe(listElement);
+        expect(listElement.parentElement).toBe(globalThis.document.body);
+      });
+
+      it("holds off on a page that is not being looked at until it is", () => {
+        setVisibilityState("hidden");
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        expect(autofillInlineMenuContentService["listElement"]).toBeUndefined();
+
+        setVisibilityState("visible");
+        globalThis.document.dispatchEvent(new Event("visibilitychange"));
+
+        expect(autofillInlineMenuContentService["listElement"].parentElement).toBe(
+          globalThis.document.body,
+        );
+      });
+
+      it("does not put the elements in place on a page that the inline menu was disabled on", () => {
+        autofillInlineMenuContentService["inlineMenuEnabled"] = false;
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+
+        expect(autofillInlineMenuContentService["listElement"]).toBeUndefined();
+      });
+
+      it("does not put the elements in place while the page is not being monitored", () => {
+        autofillInlineMenuContentService.stopMonitoring();
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+
+        expect(autofillInlineMenuContentService["listElement"]).toBeUndefined();
+      });
+
+      it("takes the elements out of the page once the page is no longer monitored", () => {
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+        const buttonElement = autofillInlineMenuContentService["buttonElement"];
+        const listElement = autofillInlineMenuContentService["listElement"];
+
+        autofillInlineMenuContentService.stopMonitoring();
+
+        expect(buttonElement.isConnected).toBe(false);
+        expect(listElement.isConnected).toBe(false);
       });
     });
   });
@@ -469,7 +771,8 @@ describe("AutofillInlineMenuContentService", () => {
       <div class="overlay-button"></div>
       <div class="overlay-list"></div>
       `;
-      mockMutationRecord = mock<MutationRecord>({ target: globalThis.document.body } as any);
+      // The body itself rather than a mock of it, which would answer to any method at all.
+      mockMutationRecord = { target: globalThis.document.body } as any;
       mockHTMLMutationRecord = mock<MutationRecord>({
         target: globalThis.document.body.parentElement,
         attributeName: "style",
@@ -484,6 +787,8 @@ describe("AutofillInlineMenuContentService", () => {
       listElement = document.querySelector(".overlay-list") as HTMLElement;
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
       autofillInlineMenuContentService["listElement"] = listElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
+      autofillInlineMenuContentService["listIframe"] = createIframeMock() as any;
       isInlineMenuListVisibleSpy = jest
         .spyOn(autofillInlineMenuContentService as any, "isInlineMenuListVisible")
         .mockResolvedValue(true);
@@ -663,9 +968,29 @@ describe("AutofillInlineMenuContentService", () => {
           persistentLastChild,
         );
 
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-          overlayElement: AutofillOverlayElement.Button,
+        expect(autofillInlineMenuContentService["buttonIframe"].close).toHaveBeenCalled();
+        expect(autofillInlineMenuContentService["listIframe"].close).toHaveBeenCalled();
+      });
+
+      it("checks the list where it was placed on the page rather than where the background expects it", async () => {
+        sendExtensionMessageSpy.mockResolvedValue({
+          list: { top: 0, left: 0, width: 0, height: 0 },
         });
+        (autofillInlineMenuContentService["listIframe"].getIframeRect as jest.Mock).mockReturnValue(
+          {
+            top: 300,
+            left: 100,
+            width: 240,
+            height: 72,
+          },
+        );
+        globalThis.document.elementFromPoint = jest.fn(() => persistentLastChild);
+
+        await autofillInlineMenuContentService["verifyInlineMenuIsNotObscured"](
+          persistentLastChild,
+        );
+
+        expect(globalThis.document.elementFromPoint).toHaveBeenLastCalledWith(220, 336);
       });
 
       it("closes the inline menu if the persistent last child overlays the inline menu list", async () => {
@@ -678,9 +1003,7 @@ describe("AutofillInlineMenuContentService", () => {
           persistentLastChild,
         );
 
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-          overlayElement: AutofillOverlayElement.List,
-        });
+        expect(autofillInlineMenuContentService["listIframe"].close).toHaveBeenCalled();
       });
     });
   });
@@ -724,18 +1047,59 @@ describe("AutofillInlineMenuContentService", () => {
   });
 
   describe("destroy", () => {
-    it("closes the inline menu", () => {
-      autofillInlineMenuContentService["buttonElement"] = document.createElement("div");
-      autofillInlineMenuContentService["listElement"] = document.createElement("div");
+    it("closes the inline menu and takes its elements out of the page", () => {
+      sendMockExtensionMessage({
+        command: "appendAutofillInlineMenuToDom",
+        overlayElement: AutofillOverlayElement.Button,
+      });
+      sendMockExtensionMessage({
+        command: "appendAutofillInlineMenuToDom",
+        overlayElement: AutofillOverlayElement.List,
+      });
+      const buttonElement = autofillInlineMenuContentService["buttonElement"];
+      const listElement = autofillInlineMenuContentService["listElement"];
+      const buttonIframe = autofillInlineMenuContentService["buttonIframe"];
+      const listIframe = autofillInlineMenuContentService["listIframe"];
+
+      autofillInlineMenuContentService.destroy();
+
+      expect(buttonIframe.isOpen()).toBe(false);
+      expect(listIframe.isOpen()).toBe(false);
+      expect(buttonElement.isConnected).toBe(false);
+      expect(listElement.isConnected).toBe(false);
+    });
+
+    it("brings the background script back on a page that the inline menu was in use on", () => {
+      sendMockExtensionMessage({
+        command: "appendAutofillInlineMenuToDom",
+        overlayElement: AutofillOverlayElement.List,
+      });
+      sendMockExtensionMessage({ command: "closeAutofillInlineMenu" });
+      sendExtensionMessageSpy.mockClear();
 
       autofillInlineMenuContentService.destroy();
 
       expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
         overlayElement: AutofillOverlayElement.Button,
       });
-      expect(sendExtensionMessageSpy).toHaveBeenCalledWith("autofillOverlayElementClosed", {
-        overlayElement: AutofillOverlayElement.List,
-      });
+    });
+
+    it("does not bring the background script back for elements that were never opened", () => {
+      autofillInlineMenuContentService.startMonitoring();
+      sendMockExtensionMessage({ command: "prepareAutofillInlineMenu" });
+      const listElement = autofillInlineMenuContentService["listElement"];
+      sendExtensionMessageSpy.mockClear();
+
+      autofillInlineMenuContentService.destroy();
+
+      expect(listElement.isConnected).toBe(false);
+      expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+    });
+
+    it("has no reason to bring the background script back when there were no elements in the page", () => {
+      autofillInlineMenuContentService.destroy();
+
+      expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
     });
 
     it("clears the persistent last child override timeout", () => {
@@ -1181,11 +1545,30 @@ describe("AutofillInlineMenuContentService", () => {
       const buttonElement = createPopoverElement();
       document.body.appendChild(buttonElement);
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
 
       autofillInlineMenuContentService.refreshTopLayerPosition();
 
       expect(buttonElement.hidePopover).toHaveBeenCalled();
       expect(buttonElement.showPopover).toHaveBeenCalled();
+    });
+
+    it("leaves an element that is in the document without being open out of the top layer", () => {
+      jest
+        .spyOn(autofillInlineMenuContentService, "getUnownedTopLayerItems")
+        .mockReturnValue([document.createElement("div")] as any);
+
+      const listElement = document.createElement("div");
+      listElement.setAttribute("popover", "manual");
+      listElement.showPopover = jest.fn();
+      listElement.hidePopover = jest.fn();
+      document.body.appendChild(listElement);
+      autofillInlineMenuContentService["listElement"] = listElement;
+      autofillInlineMenuContentService["listIframe"] = createIframeMock(false) as any;
+
+      autofillInlineMenuContentService.refreshTopLayerPosition();
+
+      expect(listElement.showPopover).not.toHaveBeenCalled();
     });
 
     it("refreshes list popover when list is in document", () => {
@@ -1196,6 +1579,7 @@ describe("AutofillInlineMenuContentService", () => {
       const listElement = createPopoverElement();
       document.body.appendChild(listElement);
       autofillInlineMenuContentService["listElement"] = listElement;
+      autofillInlineMenuContentService["listIframe"] = createIframeMock() as any;
 
       autofillInlineMenuContentService.refreshTopLayerPosition();
 
@@ -1217,7 +1601,9 @@ describe("AutofillInlineMenuContentService", () => {
       const listElement = createPopoverElement();
       document.body.appendChild(listElement);
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
       autofillInlineMenuContentService["listElement"] = listElement;
+      autofillInlineMenuContentService["listIframe"] = createIframeMock() as any;
       const getElementsByTagNameSpy = jest.spyOn(globalThis.document, "getElementsByTagName");
 
       autofillInlineMenuContentService.refreshTopLayerPosition();
@@ -1229,6 +1615,26 @@ describe("AutofillInlineMenuContentService", () => {
       expect(listElement.hidePopover).toHaveBeenCalled();
     });
 
+    it("does not refresh the elements while the inline menu is closed", () => {
+      jest
+        .spyOn(autofillInlineMenuContentService, "getUnownedTopLayerItems")
+        .mockReturnValue([document.createElement("dialog")] as any);
+
+      const buttonElement = createPopoverElement();
+      document.body.appendChild(buttonElement);
+      const listElement = createPopoverElement();
+      document.body.appendChild(listElement);
+      autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock(false) as any;
+      autofillInlineMenuContentService["listElement"] = listElement;
+      autofillInlineMenuContentService["listIframe"] = createIframeMock(false) as any;
+
+      autofillInlineMenuContentService.refreshTopLayerPosition();
+
+      expect(buttonElement.showPopover).not.toHaveBeenCalled();
+      expect(listElement.showPopover).not.toHaveBeenCalled();
+    });
+
     it("does not refresh an element that is no longer connected to the document", () => {
       jest
         .spyOn(autofillInlineMenuContentService, "getUnownedTopLayerItems")
@@ -1236,6 +1642,7 @@ describe("AutofillInlineMenuContentService", () => {
 
       const buttonElement = createPopoverElement();
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
       autofillInlineMenuContentService["refreshCountWithinTimeThreshold"].topLayer = 0;
 
       expect(() => autofillInlineMenuContentService.refreshTopLayerPosition()).not.toThrow();
@@ -1254,6 +1661,7 @@ describe("AutofillInlineMenuContentService", () => {
       buttonElement.hidePopover = jest.fn();
       document.body.appendChild(buttonElement);
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
 
       expect(() => autofillInlineMenuContentService.refreshTopLayerPosition()).not.toThrow();
       expect(buttonElement.hidePopover).not.toHaveBeenCalled();
@@ -1269,6 +1677,7 @@ describe("AutofillInlineMenuContentService", () => {
       const buttonElement = createPopoverElement();
       document.body.appendChild(buttonElement);
       autofillInlineMenuContentService["buttonElement"] = buttonElement;
+      autofillInlineMenuContentService["buttonIframe"] = createIframeMock() as any;
 
       expect(() => autofillInlineMenuContentService.refreshTopLayerPosition()).not.toThrow();
       expect(buttonElement.hidePopover).toHaveBeenCalled();

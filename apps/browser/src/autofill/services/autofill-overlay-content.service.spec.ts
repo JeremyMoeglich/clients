@@ -50,6 +50,17 @@ const mockRect = (rect: { left: number; top: number; width: number; height: numb
   }) as DOMRectReadOnly;
 
 describe("AutofillOverlayContentService", () => {
+  const fieldRect = {
+    top: 120,
+    left: 80,
+    width: 240,
+    height: 32,
+    right: 320,
+    bottom: 152,
+    x: 80,
+    y: 120,
+    toJSON: () => ({}),
+  } as DOMRect;
   let domQueryService: DomQueryService;
   let domElementVisibilityService: DomElementVisibilityService;
   let autofillInit: AutofillInit;
@@ -63,6 +74,9 @@ describe("AutofillOverlayContentService", () => {
   beforeEach(async () => {
     // Mock EventSecurity to allow synthetic events in tests
     jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(true);
+    // jsdom lays nothing out, which leaves every element without bounds. A field without
+    // bounds is taken to have gone from the page, so the fields are given some here.
+    jest.spyOn(HTMLInputElement.prototype, "getBoundingClientRect").mockReturnValue(fieldRect);
 
     inlineMenuFieldQualificationService = new InlineMenuFieldQualificationService();
     domQueryService = new DomQueryService();
@@ -379,6 +393,20 @@ describe("AutofillOverlayContentService", () => {
           });
         });
 
+        it("stops claiming keys for the inline menu list once the `Escape` key dismissed it", () => {
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: true,
+          };
+
+          autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "Escape" }));
+
+          expect(autofillOverlayContentService["inlineMenuListState"]).toEqual({
+            itemCount: 0,
+            hasSelection: false,
+          });
+        });
+
         it("repositions the overlay when autofill is not currently filling and the `Enter` key is pressed", async () => {
           const handleOverlayRepositionEventSpy = jest.spyOn(
             autofillOverlayContentService as any,
@@ -409,12 +437,8 @@ describe("AutofillOverlayContentService", () => {
           expect(handleOverlayRepositionEventSpy).not.toHaveBeenCalled();
         });
 
-        it("opens the overlay list and focuses it after a delay if it is not visible when the `ArrowDown` key is pressed", async () => {
-          jest.useFakeTimers();
+        it("opens the inline menu list in full when the `ArrowDown` key is pressed and the list has nothing to offer", async () => {
           autofillOverlayContentService["mostRecentlyFocusedField"] = autofillFieldElement;
-          jest
-            .spyOn(autofillOverlayContentService as any, "isInlineMenuListVisible")
-            .mockResolvedValue(false);
 
           autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "ArrowDown" }));
           await flushPromises();
@@ -423,21 +447,305 @@ describe("AutofillOverlayContentService", () => {
             isOpeningFullInlineMenu: true,
           });
           expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("focusAutofillInlineMenuList");
-
-          jest.advanceTimersByTime(150);
-
-          expect(sendExtensionMessageSpy).toHaveBeenCalledWith("focusAutofillInlineMenuList");
         });
 
-        it("focuses the overlay list when the `ArrowDown` key is pressed", async () => {
-          jest
-            .spyOn(autofillOverlayContentService as any, "isInlineMenuListVisible")
-            .mockResolvedValue(true);
+        it("leaves the inline menu list as it is when the `ArrowDown` key is released and the list has items", async () => {
+          autofillOverlayContentService["mostRecentlyFocusedField"] = autofillFieldElement;
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: true,
+          };
 
           autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "ArrowDown" }));
           await flushPromises();
 
-          expect(sendExtensionMessageSpy).toHaveBeenCalledWith("focusAutofillInlineMenuList");
+          expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("openAutofillInlineMenu", {
+            isOpeningFullInlineMenu: true,
+          });
+        });
+      });
+
+      describe("form field keydown event listener", () => {
+        const dispatchKeydown = (init: KeyboardEventInit) => {
+          const event = new KeyboardEvent("keydown", { cancelable: true, bubbles: true, ...init });
+          autofillFieldElement.dispatchEvent(event);
+          return event;
+        };
+
+        beforeEach(async () => {
+          await autofillOverlayContentService.setupOverlayListeners(
+            autofillFieldElement,
+            autofillFieldData,
+            pageDetailsMock,
+          );
+          jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(true);
+          sendExtensionMessageSpy.mockClear();
+        });
+
+        it.each(["ArrowDown", "ArrowUp"])(
+          "passes the `%s` key on to the inline menu list when it has items",
+          (code) => {
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: false,
+            };
+
+            const event = dispatchKeydown({ code });
+
+            expect(event.defaultPrevented).toBe(true);
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "autofillInlineMenuKeyboardCommand",
+              { key: code },
+            );
+          },
+        );
+
+        it("keeps the page from acting on a key that was passed on to the inline menu list", () => {
+          const pageKeydownHandler = jest.fn();
+          document.addEventListener("keydown", pageKeydownHandler);
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: false,
+          };
+
+          dispatchKeydown({ code: "ArrowDown" });
+          document.removeEventListener("keydown", pageKeydownHandler);
+
+          expect(pageKeydownHandler).not.toHaveBeenCalled();
+        });
+
+        it("leaves the arrow keys to the page when the inline menu list has no items", () => {
+          const event = dispatchKeydown({ code: "ArrowDown" });
+
+          expect(event.defaultPrevented).toBe(false);
+          expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+        });
+
+        it.each(["Enter", "NumpadEnter"])(
+          "fills the selected item of the inline menu list when the `%s` key is pressed",
+          (code) => {
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: true,
+            };
+
+            const event = dispatchKeydown({ code });
+
+            expect(event.defaultPrevented).toBe(true);
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "autofillInlineMenuKeyboardCommand",
+              { key: "Enter" },
+            );
+            expect(autofillOverlayContentService["inlineMenuListState"]).toEqual({
+              itemCount: 2,
+              hasSelection: false,
+            });
+          },
+        );
+
+        it("leaves the `Enter` key to the page when nothing is selected in the inline menu list", () => {
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: false,
+          };
+
+          const event = dispatchKeydown({ code: "Enter" });
+
+          expect(event.defaultPrevented).toBe(false);
+          expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+        });
+
+        it.each(["ctrlKey", "altKey", "metaKey", "shiftKey"])(
+          "leaves a key pressed in combination with the %s to the page",
+          (modifierKey) => {
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: true,
+            };
+
+            const event = dispatchKeydown({ code: "Enter", [modifierKey]: true });
+
+            expect(event.defaultPrevented).toBe(false);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          },
+        );
+
+        it("ignores key presses that did not originate from the user", () => {
+          jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(false);
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: true,
+          };
+
+          const event = dispatchKeydown({ code: "Enter" });
+
+          expect(event.defaultPrevented).toBe(false);
+          expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+        });
+
+        describe("closing the list with the `Escape` key", () => {
+          it("closes a list that has something to show and keeps the key from the page", () => {
+            const pageKeydownHandler = jest.fn();
+            globalThis.document.addEventListener("keydown", pageKeydownHandler);
+            autofillOverlayContentService["mostRecentlyFocusedField"] = autofillFieldElement;
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: false,
+            };
+
+            const event = dispatchKeydown({ code: "Escape" });
+            globalThis.document.removeEventListener("keydown", pageKeydownHandler);
+
+            expect(event.defaultPrevented).toBe(true);
+            expect(pageKeydownHandler).not.toHaveBeenCalled();
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
+              forceCloseInlineMenu: true,
+            });
+            expect(autofillOverlayContentService["inlineMenuListState"]).toEqual({
+              itemCount: 0,
+              hasSelection: false,
+            });
+            expect(autofillOverlayContentService["inlineMenuDismissedField"]).toBe(
+              autofillFieldElement,
+            );
+          });
+
+          it("leaves the key to the page when there is no list to close", () => {
+            const event = dispatchKeydown({ code: "Escape" });
+
+            expect(event.defaultPrevented).toBe(false);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("does not close the inline menu a second time when the key is released", () => {
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: false,
+            };
+            dispatchKeydown({ code: "Escape" });
+            sendExtensionMessageSpy.mockClear();
+
+            autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "Escape" }));
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("leaves the page its key the next time, once the list is closed", () => {
+            autofillOverlayContentService["inlineMenuListState"] = {
+              itemCount: 2,
+              hasSelection: false,
+            };
+            dispatchKeydown({ code: "Escape" });
+            autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "Escape" }));
+
+            const event = dispatchKeydown({ code: "Escape" });
+
+            expect(event.defaultPrevented).toBe(false);
+          });
+        });
+
+        describe("opening the list with the control key and the space bar", () => {
+          it("opens the list in full and keeps the key from the page and the field", () => {
+            const pageKeydownHandler = jest.fn();
+            globalThis.document.addEventListener("keydown", pageKeydownHandler);
+
+            const event = dispatchKeydown({ code: "Space", ctrlKey: true });
+            globalThis.document.removeEventListener("keydown", pageKeydownHandler);
+
+            expect(event.defaultPrevented).toBe(true);
+            expect(pageKeydownHandler).not.toHaveBeenCalled();
+            expect(sendExtensionMessageSpy.mock.calls.map(([command]) => command)).toEqual([
+              "updateIsFieldCurrentlyFocused",
+              "updateFocusedFieldData",
+              "openAutofillInlineMenu",
+            ]);
+            expect(sendExtensionMessageSpy).toHaveBeenLastCalledWith("openAutofillInlineMenu", {
+              isOpeningFullInlineMenu: true,
+            });
+          });
+
+          it("brings back a list that was dismissed from the field", () => {
+            autofillOverlayContentService["inlineMenuDismissedField"] = autofillFieldElement;
+
+            dispatchKeydown({ code: "Space", ctrlKey: true });
+
+            expect(autofillOverlayContentService["inlineMenuDismissedField"]).toBeNull();
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu", {
+              isOpeningFullInlineMenu: true,
+            });
+          });
+
+          it("opens the list once for a key that is held down", () => {
+            dispatchKeydown({ code: "Space", ctrlKey: true });
+            sendExtensionMessageSpy.mockClear();
+
+            const event = dispatchKeydown({ code: "Space", ctrlKey: true, repeat: true });
+
+            expect(event.defaultPrevented).toBe(true);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it.each(["altKey", "metaKey", "shiftKey"])(
+            "leaves the combination to the page when the %s is held as well",
+            (modifierKey) => {
+              const event = dispatchKeydown({ code: "Space", ctrlKey: true, [modifierKey]: true });
+
+              expect(event.defaultPrevented).toBe(false);
+              expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+            },
+          );
+
+          it("leaves the space bar alone when it is pressed by itself", () => {
+            const event = dispatchKeydown({ code: "Space" });
+
+            expect(event.defaultPrevented).toBe(false);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("does not open the list on a field that cannot be filled", () => {
+            autofillFieldElement.setAttribute("readonly", "true");
+
+            const event = dispatchKeydown({ code: "Space", ctrlKey: true });
+            autofillFieldElement.removeAttribute("readonly");
+
+            expect(event.defaultPrevented).toBe(false);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("ignores a combination that did not originate from the user", () => {
+            jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(false);
+
+            const event = dispatchKeydown({ code: "Space", ctrlKey: true });
+
+            expect(event.defaultPrevented).toBe(false);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+        });
+
+        it("stores the state of the inline menu list that the background script relays", () => {
+          sendMockExtensionMessage({
+            command: "updateAutofillInlineMenuListState",
+            listState: { itemCount: 3, hasSelection: true },
+          });
+
+          expect(autofillOverlayContentService["inlineMenuListState"]).toEqual({
+            itemCount: 3,
+            hasSelection: true,
+          });
+        });
+
+        it("clears the state of the inline menu list when none is relayed", () => {
+          autofillOverlayContentService["inlineMenuListState"] = {
+            itemCount: 2,
+            hasSelection: true,
+          };
+
+          sendMockExtensionMessage({ command: "updateAutofillInlineMenuListState" });
+
+          expect(autofillOverlayContentService["inlineMenuListState"]).toEqual({
+            itemCount: 0,
+            hasSelection: false,
+          });
         });
       });
 
@@ -528,34 +836,245 @@ describe("AutofillOverlayContentService", () => {
           );
         });
 
-        it("Closes the inline menu list and does not re-open the inline menu if the field has a value", async () => {
-          (autofillFieldElement as HTMLInputElement).value = "test";
-
-          await autofillOverlayContentService.setupOverlayListeners(
-            autofillFieldElement,
-            autofillFieldData,
-            pageDetailsMock,
-          );
-          autofillFieldElement.dispatchEvent(new Event("input"));
-          await flushPromises();
-
-          expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
-            overlayElement: AutofillOverlayElement.List,
-            forceCloseInlineMenu: true,
+        describe("when the value was written by a script", () => {
+          beforeEach(() => {
+            jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(false);
           });
-          expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("openAutofillInlineMenu");
+
+          it("closes the inline menu list and does not re-open the inline menu if the field has a value", async () => {
+            (autofillFieldElement as HTMLInputElement).value = "test";
+
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
+              overlayElement: AutofillOverlayElement.List,
+              forceCloseInlineMenu: true,
+            });
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("openAutofillInlineMenu");
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith(
+              "updateInlineMenuFilterQuery",
+              expect.anything(),
+            );
+          });
+
+          it("opens the inline menu if the field does not have a value", async () => {
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu");
+          });
         });
 
-        it("opens the inline menu if the field does not have a value", async () => {
-          await autofillOverlayContentService.setupOverlayListeners(
-            autofillFieldElement,
-            autofillFieldData,
-            pageDetailsMock,
-          );
-          autofillFieldElement.dispatchEvent(new Event("input"));
-          await flushPromises();
+        describe("when the value was typed by the user", () => {
+          beforeEach(() => {
+            jest.spyOn(EventSecurity, "isEventTrusted").mockReturnValue(true);
+          });
 
-          expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu");
+          it("narrows the inline menu list down to what was typed into a username field", async () => {
+            (autofillFieldElement as HTMLInputElement).value = "jer";
+
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("updateInlineMenuFilterQuery", {
+              filterQuery: "jer",
+            });
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("closeAutofillInlineMenu", {
+              overlayElement: AutofillOverlayElement.List,
+              forceCloseInlineMenu: true,
+            });
+          });
+
+          it("updates the inline menu list on every key stroke", async () => {
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+
+            for (const value of ["j", "je", "jer"]) {
+              (autofillFieldElement as HTMLInputElement).value = value;
+              autofillFieldElement.dispatchEvent(new Event("input"));
+            }
+            await flushPromises();
+
+            for (const filterQuery of ["j", "je", "jer"]) {
+              expect(sendExtensionMessageSpy).toHaveBeenCalledWith("updateInlineMenuFilterQuery", {
+                filterQuery,
+              });
+            }
+          });
+
+          it("does not bring back a list that the user dismissed with the `Escape` key", async () => {
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillOverlayContentService["mostRecentlyFocusedField"] = autofillFieldElement;
+            autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "Escape" }));
+
+            (autofillFieldElement as HTMLInputElement).value = "jer";
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith(
+              "updateInlineMenuFilterQuery",
+              expect.anything(),
+            );
+          });
+
+          it("filters the list again once a dismissed field is focused anew", async () => {
+            jest
+              .spyOn(autofillOverlayContentService as any, "isFieldCurrentlyFilling")
+              .mockResolvedValue(false);
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillOverlayContentService["mostRecentlyFocusedField"] = autofillFieldElement;
+            autofillFieldElement.dispatchEvent(new KeyboardEvent("keyup", { code: "Escape" }));
+
+            autofillFieldElement.dispatchEvent(new Event("focus"));
+            await flushPromises();
+            (autofillFieldElement as HTMLInputElement).value = "jer";
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("updateInlineMenuFilterQuery", {
+              filterQuery: "jer",
+            });
+          });
+
+          it("passes on what was typed while the inline menu was still being opened", async () => {
+            jest
+              .spyOn(autofillOverlayContentService as any, "isFieldCurrentlyFilling")
+              .mockResolvedValue(false);
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+
+            autofillFieldElement.dispatchEvent(new Event("focus"));
+            (autofillFieldElement as HTMLInputElement).value = "jm";
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu", {
+              filterQuery: "jm",
+            });
+          });
+
+          it("opens the inline menu unfiltered on a field that was typed into before it was focused", async () => {
+            jest
+              .spyOn(autofillOverlayContentService as any, "isFieldCurrentlyFilling")
+              .mockResolvedValue(false);
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            (autofillFieldElement as HTMLInputElement).value = "jm";
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+            sendExtensionMessageSpy.mockClear();
+
+            autofillFieldElement.dispatchEvent(new Event("focus"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu");
+          });
+
+          it("still stores what was typed for use when adding a new vault item", async () => {
+            (autofillFieldElement as HTMLInputElement).value = "jer";
+
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(autofillOverlayContentService["userFilledFields"].username).toEqual(
+              autofillFieldElement,
+            );
+          });
+
+          it("closes the inline menu list instead when a password is typed", async () => {
+            const passwordFieldElement = document.getElementById(
+              "password-field",
+            ) as ElementWithOpId<FormFieldElement>;
+            (passwordFieldElement as HTMLInputElement).value = "hunter2";
+            const passwordFieldData = createAutofillFieldMock({
+              opid: "password-field",
+              form: "validFormId",
+              elementNumber: 2,
+              type: "password",
+            });
+
+            await autofillOverlayContentService.setupOverlayListeners(
+              passwordFieldElement,
+              passwordFieldData,
+              pageDetailsMock,
+            );
+            passwordFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith(
+              "updateInlineMenuFilterQuery",
+              expect.anything(),
+            );
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
+              overlayElement: AutofillOverlayElement.List,
+              forceCloseInlineMenu: true,
+            });
+          });
+
+          it("never uses the value of a password field that was switched over to showing its content", async () => {
+            const passwordFieldElement = document.getElementById(
+              "password-field",
+            ) as ElementWithOpId<FormFieldElement>;
+            const passwordFieldData = createAutofillFieldMock({
+              opid: "password-field",
+              form: "validFormId",
+              elementNumber: 2,
+              type: "password",
+            });
+
+            await autofillOverlayContentService.setupOverlayListeners(
+              passwordFieldElement,
+              passwordFieldData,
+              pageDetailsMock,
+            );
+            (passwordFieldElement as HTMLInputElement).type = "text";
+            (passwordFieldElement as HTMLInputElement).value = "hunter2";
+            passwordFieldElement.dispatchEvent(new Event("input"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith(
+              "updateInlineMenuFilterQuery",
+              expect.anything(),
+            );
+          });
         });
 
         describe("input changes on a field filled by a card cipher", () => {
@@ -1185,6 +1704,174 @@ describe("AutofillOverlayContentService", () => {
           );
         });
 
+        describe("looking for the username that the form already holds", () => {
+          const passwordFieldData = () =>
+            createAutofillFieldMock({
+              opid: "password",
+              type: "password",
+              inlineMenuFillType: CipherType.Login,
+            });
+          const getPasswordField = () =>
+            document.getElementById("password") as ElementWithOpId<FormFieldElement>;
+          const getUsernameHint = (
+            element: ElementWithOpId<FormFieldElement> = getPasswordField(),
+            fieldData: AutofillField = passwordFieldData(),
+          ) => autofillOverlayContentService["getUsernameHint"](element, fieldData);
+
+          it("finds a username that is carried along in an input hidden with css", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="email" autocomplete="username" value="jeremy@example.com" style="display: none" />
+                <input type="password" id="password" autocomplete="current-password" />
+              </form>`;
+
+            expect(getUsernameHint()).toBe("jeremy@example.com");
+          });
+
+          it("finds a username that is carried along in a hidden input", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="hidden" name="csrf" value="b2c1f0" />
+                <input type="hidden" name="username" value="jmoeglich" />
+                <input type="password" id="password" />
+              </form>`;
+
+            expect(getUsernameHint()).toBe("jmoeglich");
+          });
+
+          it("finds a username that was entered into the same form", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="text" id="login-email" value=" jeremy@example.com " />
+                <input type="password" id="password" />
+              </form>`;
+
+            expect(getUsernameHint()).toBe("jeremy@example.com");
+          });
+
+          it("goes by the input that is marked as the username over one that merely looks like it", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="hidden" name="login_challenge" value="9f8e7d" />
+                <input type="text" autocomplete="username" value="jmoeglich" />
+                <input type="password" id="password" />
+              </form>`;
+
+            expect(getUsernameHint()).toBe("jmoeglich");
+          });
+
+          it("finds the username for a verification code field", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="hidden" name="email" value="jeremy@example.com" />
+                <input type="text" id="code" autocomplete="one-time-code" />
+              </form>`;
+            const codeField = document.getElementById("code") as ElementWithOpId<FormFieldElement>;
+            const codeFieldData = createAutofillFieldMock({
+              opid: "code",
+              type: "text",
+              inlineMenuFillType: CipherType.Login,
+            });
+
+            expect(getUsernameHint(codeField, codeFieldData)).toBe("jeremy@example.com");
+          });
+
+          it("ignores the inputs of other forms", () => {
+            document.body.innerHTML = `
+              <form><input type="email" autocomplete="username" value="newsletter@example.com" /></form>
+              <form><input type="password" id="password" /></form>`;
+
+            expect(getUsernameHint()).toBeUndefined();
+          });
+
+          it("ignores inputs that are empty, overly long or not text", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="text" autocomplete="username" value="   " />
+                <input type="text" name="username" value="${"a".repeat(255)}" />
+                <input type="checkbox" name="remember-login" value="on" />
+                <input type="password" id="password" />
+              </form>`;
+
+            expect(getUsernameHint()).toBeUndefined();
+          });
+
+          it("only goes by an input that is marked as the username when the field has no form", () => {
+            document.body.innerHTML = `
+              <input type="text" name="username" value="looks-like-it" />
+              <input type="password" id="password" />`;
+
+            expect(getUsernameHint()).toBeUndefined();
+
+            document.body.innerHTML = `
+              <input type="text" autocomplete="username" value="jmoeglich" />
+              <input type="password" id="password" />`;
+
+            expect(getUsernameHint()).toBe("jmoeglich");
+          });
+
+          it("does not apply to the field that takes the username", async () => {
+            (autofillFieldElement as HTMLInputElement).value = "jmoeglich";
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+
+            expect(
+              getUsernameHint(
+                autofillFieldElement,
+                autofillOverlayContentService["formFieldElements"].get(autofillFieldElement),
+              ),
+            ).toBeUndefined();
+          });
+
+          it("does not apply to a field that takes a new password", () => {
+            document.body.innerHTML = `
+              <form>
+                <input type="email" autocomplete="username" value="jeremy@example.com" />
+                <input type="password" id="password" autocomplete="new-password" />
+              </form>`;
+            const newPasswordFieldData = createAutofillFieldMock({
+              opid: "password",
+              type: "password",
+              inlineMenuFillType: InlineMenuFillTypes.PasswordGeneration,
+            });
+
+            expect(getUsernameHint(getPasswordField(), newPasswordFieldData)).toBeUndefined();
+          });
+
+          it("passes the username on along with the focused field", async () => {
+            jest
+              .spyOn(autofillOverlayContentService as any, "isFieldCurrentlyFilling")
+              .mockResolvedValue(false);
+            (autofillFieldElement as HTMLInputElement).value = "jmoeglich";
+            const passwordFieldElement = document.getElementById(
+              "password-field",
+            ) as ElementWithOpId<FormFieldElement>;
+            await autofillOverlayContentService.setupOverlayListeners(
+              passwordFieldElement,
+              createAutofillFieldMock({
+                opid: "password-field",
+                form: "validFormId",
+                elementNumber: 2,
+                type: "password",
+              }),
+              pageDetailsMock,
+            );
+
+            passwordFieldElement.dispatchEvent(new Event("focus"));
+            await flushPromises();
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "updateFocusedFieldData",
+              expect.objectContaining({
+                focusedFieldData: expect.objectContaining({ usernameHint: "jmoeglich" }),
+              }),
+            );
+          });
+        });
+
         it("opens the autofill inline menu ", async () => {
           await autofillOverlayContentService.setupOverlayListeners(
             autofillFieldElement,
@@ -1196,6 +1883,215 @@ describe("AutofillOverlayContentService", () => {
           await flushPromises();
 
           expect(sendExtensionMessageSpy).toHaveBeenCalledWith("openAutofillInlineMenu");
+        });
+
+        it("tells the background of the field before asking it to open the inline menu", async () => {
+          await autofillOverlayContentService.setupOverlayListeners(
+            autofillFieldElement,
+            autofillFieldData,
+            pageDetailsMock,
+          );
+          sendExtensionMessageSpy.mockClear();
+
+          autofillFieldElement.dispatchEvent(new Event("focus"));
+          await flushPromises();
+
+          expect(sendExtensionMessageSpy.mock.calls.map(([command]) => command)).toEqual([
+            "updateIsFieldCurrentlyFocused",
+            "updateFocusedFieldData",
+            "openAutofillInlineMenu",
+          ]);
+        });
+
+        it("measures the field right away rather than on the next frame", async () => {
+          await autofillOverlayContentService.setupOverlayListeners(
+            autofillFieldElement,
+            autofillFieldData,
+            pageDetailsMock,
+          );
+
+          autofillFieldElement.dispatchEvent(new Event("focus"));
+          await flushPromises();
+
+          expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+            "updateFocusedFieldData",
+            expect.objectContaining({
+              focusedFieldData: expect.objectContaining({
+                focusedFieldRects: { top: 120, left: 80, width: 240, height: 32 },
+              }),
+            }),
+          );
+        });
+
+        describe("telling a field that takes the password apart", () => {
+          const focusField = async (type: string, fieldType = type) => {
+            const fieldElement = document.createElement(
+              "input",
+            ) as ElementWithOpId<FormFieldElement>;
+            (fieldElement as HTMLInputElement).type = type;
+            fieldElement.opid = "some-field";
+            document.getElementById("validFormId").appendChild(fieldElement);
+            await autofillOverlayContentService.setupOverlayListeners(
+              fieldElement,
+              createAutofillFieldMock({
+                opid: "some-field",
+                form: "validFormId",
+                elementNumber: 2,
+                type: fieldType,
+                autoCompleteType: fieldType === "password" ? "current-password" : "username",
+              }),
+              pageDetailsMock,
+            );
+
+            fieldElement.dispatchEvent(new Event("focus"));
+            await flushPromises();
+          };
+          const expectPasswordField = (isPasswordField: boolean) =>
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "updateFocusedFieldData",
+              expect.objectContaining({
+                focusedFieldData: expect.objectContaining({ isPasswordField }),
+              }),
+            );
+
+          it("flags a password field", async () => {
+            await focusField("password");
+
+            expectPasswordField(true);
+          });
+
+          it("flags a password field that was switched over to showing its content", async () => {
+            await focusField("text", "password");
+
+            expectPasswordField(true);
+          });
+
+          it("does not flag a field that takes the username", async () => {
+            await focusField("text");
+
+            expectPasswordField(false);
+          });
+        });
+
+        describe("keeping track of the focused field", () => {
+          const moveField = (rect: Partial<DOMRect>) =>
+            (autofillFieldElement.getBoundingClientRect as jest.Mock).mockReturnValue({
+              ...fieldRect,
+              ...rect,
+            });
+
+          beforeEach(async () => {
+            jest.useFakeTimers();
+            await autofillOverlayContentService.setupOverlayListeners(
+              autofillFieldElement,
+              autofillFieldData,
+              pageDetailsMock,
+            );
+            autofillFieldElement.dispatchEvent(new Event("focus"));
+            await flushPromises();
+            sendExtensionMessageSpy.mockClear();
+          });
+
+          it("leaves the inline menu where it is while the field stays put", () => {
+            jest.advanceTimersByTime(1000);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("has the inline menu follow a field that the page moved without scrolling", () => {
+            moveField({ top: 300, left: 400 });
+
+            jest.advanceTimersByTime(150);
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "triggerAutofillOverlayReposition",
+            );
+          });
+
+          it("acts on each move of the field once", () => {
+            moveField({ top: 300 });
+            jest.advanceTimersByTime(150);
+            sendExtensionMessageSpy.mockClear();
+
+            jest.advanceTimersByTime(1000);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("has the inline menu follow a field that changed in size", () => {
+            moveField({ width: 400 });
+
+            jest.advanceTimersByTime(150);
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith(
+              "triggerAutofillOverlayReposition",
+            );
+          });
+
+          it("does not act on a move of less than a pixel", () => {
+            moveField({ top: 120.4 });
+
+            jest.advanceTimersByTime(1000);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("does not bring back an inline menu that was dismissed from the field", () => {
+            autofillOverlayContentService["inlineMenuDismissedField"] = autofillFieldElement;
+            moveField({ top: 300 });
+
+            jest.advanceTimersByTime(1000);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("stops keeping track of the field once it loses the focus", () => {
+            autofillFieldElement.dispatchEvent(new Event("blur"));
+            sendExtensionMessageSpy.mockClear();
+            moveField({ top: 300 });
+
+            jest.advanceTimersByTime(1000);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it.each([
+            ["hidden", () => moveField({ width: 0, height: 0, top: 0, left: 0 })],
+            ["taken out of the page", () => autofillFieldElement.remove()],
+          ])("closes the inline menu when the focused field is %s", async (_, takeFieldAway) => {
+            const observer = autofillOverlayContentService["focusedFieldObserver"] as any;
+            takeFieldAway();
+
+            observer.callback([
+              {
+                target: autofillFieldElement,
+                boundingClientRect: autofillFieldElement.getBoundingClientRect(),
+              },
+            ]);
+
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("updateIsFieldCurrentlyFocused", {
+              isFieldCurrentlyFocused: false,
+            });
+            expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
+              forceCloseInlineMenu: true,
+            });
+            sendExtensionMessageSpy.mockClear();
+            jest.advanceTimersByTime(1000);
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
+
+          it("does not close the inline menu over a field that is still on the page", () => {
+            const observer = autofillOverlayContentService["focusedFieldObserver"] as any;
+
+            observer.callback([
+              {
+                target: autofillFieldElement,
+                boundingClientRect: autofillFieldElement.getBoundingClientRect(),
+              },
+            ]);
+
+            expect(sendExtensionMessageSpy).not.toHaveBeenCalled();
+          });
         });
 
         it("does not open the autofill inline menu for readonly fields", async () => {
@@ -1965,6 +2861,72 @@ describe("AutofillOverlayContentService", () => {
 
       expect(targetedOtpField.accountCreationFieldType).toBe("totp");
     });
+
+    describe("having the inline menu put in place ahead of time", () => {
+      const setupField = (opid: string) => {
+        const fieldElement = document.createElement("input") as ElementWithOpId<FormFieldElement>;
+        fieldElement.opid = opid;
+        document.getElementById("validFormId").appendChild(fieldElement);
+
+        return autofillOverlayContentService.setupOverlayListeners(
+          fieldElement,
+          { ...autofillFieldData, opid },
+          pageDetailsMock,
+        );
+      };
+      const preparationRequests = () =>
+        sendExtensionMessageSpy.mock.calls.filter(
+          ([command]) => command === "prepareAutofillInlineMenuForTab",
+        );
+
+      it("asks for it once a field turns out to be one that the inline menu applies to", async () => {
+        await autofillOverlayContentService.setupOverlayListeners(
+          autofillFieldElement,
+          autofillFieldData,
+          pageDetailsMock,
+        );
+
+        expect(preparationRequests()).toHaveLength(1);
+      });
+
+      it("asks once for the fields that are set up together", async () => {
+        await autofillOverlayContentService.setupOverlayListeners(
+          autofillFieldElement,
+          autofillFieldData,
+          pageDetailsMock,
+        );
+        await setupField("second-field");
+        await setupField("third-field");
+
+        expect(preparationRequests()).toHaveLength(1);
+      });
+
+      it("asks again for a field that shows up later on", async () => {
+        jest.useFakeTimers();
+        await autofillOverlayContentService.setupOverlayListeners(
+          autofillFieldElement,
+          autofillFieldData,
+          pageDetailsMock,
+        );
+        jest.advanceTimersByTime(1000);
+
+        await setupField("late-field");
+
+        expect(preparationRequests()).toHaveLength(2);
+      });
+
+      it("does not ask for it on behalf of a field that the inline menu does not apply to", async () => {
+        autofillFieldData.type = "hidden";
+
+        await autofillOverlayContentService.setupOverlayListeners(
+          autofillFieldElement,
+          autofillFieldData,
+          pageDetailsMock,
+        );
+
+        expect(preparationRequests()).toHaveLength(0);
+      });
+    });
   });
 
   describe("refreshMenuLayerPosition", () => {
@@ -2330,6 +3292,49 @@ describe("AutofillOverlayContentService", () => {
 
         expect(updateMostRecentlyFocusedFieldSpy).toHaveBeenCalled();
         expect(sendResponseSpy).toHaveBeenCalledWith(true);
+      });
+
+      it("does not take a field that was taken out of the page for one in the corner of the viewport", async () => {
+        const removedField = document.createElement("input") as ElementWithOpId<FormFieldElement>;
+        autofillOverlayContentService["mostRecentlyFocusedField"] = removedField;
+        const updateMostRecentlyFocusedFieldSpy = jest.spyOn(
+          autofillOverlayContentService as any,
+          "updateMostRecentlyFocusedField",
+        );
+
+        sendMockExtensionMessage(
+          { command: "checkIsMostRecentlyFocusedFieldWithinViewport" },
+          mock<chrome.runtime.MessageSender>(),
+          sendResponseSpy,
+        );
+        await flushPromises();
+
+        expect(updateMostRecentlyFocusedFieldSpy).not.toHaveBeenCalled();
+        expect(sendResponseSpy).toHaveBeenCalledWith(false);
+      });
+
+      it("does not take a field that was hidden for one in the corner of the viewport", async () => {
+        autofillOverlayContentService["mostRecentlyFocusedField"] = mock<
+          ElementWithOpId<FormFieldElement>
+        >({ isConnected: true } as any);
+        jest
+          .spyOn(autofillOverlayContentService as any, "updateMostRecentlyFocusedField")
+          .mockImplementation(() => {
+            autofillOverlayContentService["focusedFieldData"] = {
+              focusedFieldStyles: { paddingRight: "10", paddingLeft: "10" },
+              focusedFieldRects: { width: 0, height: 0, top: 0, left: 0 },
+              inlineMenuFillType: CipherType.Login,
+            };
+          });
+
+        sendMockExtensionMessage(
+          { command: "checkIsMostRecentlyFocusedFieldWithinViewport" },
+          mock<chrome.runtime.MessageSender>(),
+          sendResponseSpy,
+        );
+        await flushPromises();
+
+        expect(sendResponseSpy).toHaveBeenCalledWith(false);
       });
     });
 
@@ -3118,7 +4123,6 @@ describe("AutofillOverlayContentService", () => {
     });
 
     it("clears all existing timeouts", () => {
-      autofillOverlayContentService["focusInlineMenuListTimeout"] = setTimeout(jest.fn(), 100);
       autofillOverlayContentService["closeInlineMenuOnRedirectTimeout"] = setTimeout(
         jest.fn(),
         100,
@@ -3126,9 +4130,6 @@ describe("AutofillOverlayContentService", () => {
 
       autofillOverlayContentService.destroy();
 
-      expect(clearTimeout).toHaveBeenCalledWith(
-        autofillOverlayContentService["focusInlineMenuListTimeout"],
-      );
       expect(clearTimeout).toHaveBeenCalledWith(
         autofillOverlayContentService["closeInlineMenuOnRedirectTimeout"],
       );

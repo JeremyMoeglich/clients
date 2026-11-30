@@ -5,6 +5,7 @@ export type InlineMenuExtensionMessageHandlers = {
   [key: string]: CallableFunction;
   closeAutofillInlineMenu: ({ message }: AutofillExtensionMessageParam) => void;
   appendAutofillInlineMenuToDom: ({ message }: AutofillExtensionMessageParam) => Promise<void>;
+  prepareAutofillInlineMenu: () => void;
 };
 
 export interface AutofillInlineMenuContentService extends AutofillMonitor {

@@ -44,6 +44,7 @@ export type AutofillOverlayContentExtensionMessageHandlers = {
   getInlineMenuFormFieldData: ({
     message,
   }: AutofillExtensionMessageParam) => Promise<ModifyLoginCipherFormData | void>;
+  updateAutofillInlineMenuListState: ({ message }: AutofillExtensionMessageParam) => void;
 };
 
 export interface AutofillOverlayContentService extends AutofillMonitor {

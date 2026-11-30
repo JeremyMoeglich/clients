@@ -33,6 +33,11 @@ const experienceValidationBackoffThresholds = {
 
 type BackoffCheckType = keyof typeof experienceValidationBackoffThresholds;
 
+/** A node that is able to move its children around without resetting their state. */
+type StateAwareParentNode = HTMLElement & {
+  moveBefore?: (node: Node, child: Node | null) => void;
+};
+
 export class AutofillInlineMenuContentService implements AutofillInlineMenuContentServiceInterface {
   private readonly sendExtensionMessage = sendExtensionMessage;
   private readonly generateRandomCustomElementName = generateRandomCustomElementName;
@@ -74,7 +79,11 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
   private readonly extensionMessageHandlers: InlineMenuExtensionMessageHandlers = {
     closeAutofillInlineMenu: ({ message }) => this.closeInlineMenu(message),
     appendAutofillInlineMenuToDom: ({ message }) => this.appendInlineMenuElements(message),
+    prepareAutofillInlineMenu: () => this.prepareInlineMenu(),
   };
+  private isPreparingInlineMenu = false;
+  /** Identifies whether the inline menu was opened on the page since monitoring started. */
+  private hasOpenedInlineMenu = false;
 
   private isMonitoring = false;
 
@@ -116,6 +125,21 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
   stopMonitoring(): void {
     this.isMonitoring = false;
     this.closeInlineMenu();
+    globalThis.document.removeEventListener("visibilitychange", this.prepareInlineMenu);
+    this.isPreparingInlineMenu = false;
+    this.buttonElement?.remove();
+    this.listElement?.remove();
+    if (this.hasOpenedInlineMenu) {
+      this.hasOpenedInlineMenu = false;
+      // Monitoring also stops when the background script goes away, which it does once it
+      // has been idle for a while. This message brings it back, upon which it sets the
+      // page up again. Without it the inline menu would be gone from a page that it was
+      // in use on until that page is reloaded. A page on which it was never opened is
+      // left to be set up again whenever the background script next starts.
+      void this.sendExtensionMessage("autofillOverlayElementClosed", {
+        overlayElement: AutofillOverlayElement.Button,
+      });
+    }
     this.unobservePageAttributes();
     this.unobserveCustomElements();
     this.unobserveContainerElement();
@@ -146,17 +170,6 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
   }
 
   /**
-   * Checks if the inline menu button is visible at the top frame.
-   */
-  private async isInlineMenuButtonVisible() {
-    // `isConnected` check for extra defensiveness in cases where the host element is disconnected
-    return (
-      !!this.buttonElement?.isConnected &&
-      (await this.sendExtensionMessage("checkIsAutofillInlineMenuButtonVisible")) === true
-    );
-  }
-
-  /**
    * Checks if the inline menu list if visible at the top frame.
    */
   private async isInlineMenuListVisible() {
@@ -166,6 +179,46 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
       (await this.sendExtensionMessage("checkIsAutofillInlineMenuListVisible")) === true
     );
   }
+
+  /**
+   * Puts the inline menu elements in place ahead of a field being focused. Loading their
+   * iframes is what takes the time when the inline menu opens, so it is done as soon as
+   * the page turns out to have a field that the inline menu applies to. The elements take
+   * up no room and show nothing until the inline menu is opened.
+   *
+   * A page that is not being looked at is left alone until it is.
+   */
+  private prepareInlineMenu = () => {
+    if (!this.inlineMenuEnabled || !this.isMonitoring || !globalThis.document.body) {
+      return;
+    }
+
+    if (globalThis.document.visibilityState === "hidden") {
+      if (!this.isPreparingInlineMenu) {
+        this.isPreparingInlineMenu = true;
+        globalThis.document.addEventListener("visibilitychange", this.prepareInlineMenu);
+      }
+      return;
+    }
+
+    globalThis.document.removeEventListener("visibilitychange", this.prepareInlineMenu);
+    this.isPreparingInlineMenu = false;
+
+    if (!this.buttonElement) {
+      this.buttonElement = this.createButtonElement();
+      this.updateCustomElementDefaultStyles(this.buttonElement);
+    }
+    if (!this.listElement) {
+      this.listElement = this.createListElement();
+      this.updateCustomElementDefaultStyles(this.listElement);
+    }
+
+    for (const element of [this.buttonElement, this.listElement]) {
+      if (!element.isConnected) {
+        globalThis.document.body.appendChild(element);
+      }
+    }
+  };
 
   /**
    * Removes the autofill inline menu from the page. This will initially
@@ -189,74 +242,129 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
   };
 
   /**
-   * Removes the inline menu button from the DOM if it is currently present. Will
-   * also remove the inline menu reposition event listeners.
+   * Closes the inline menu button if it is open. The element stays in the page, out of
+   * sight, so that it does not have to load again the next time it is shown. Closing it
+   * disconnects it from the background script, which is how that learns of the closure.
    */
   private closeInlineMenuButton() {
-    if (this.buttonElement) {
-      this.buttonElement.remove();
-      void this.sendExtensionMessage("autofillOverlayElementClosed", {
-        overlayElement: AutofillOverlayElement.Button,
-      });
+    if (this.buttonElement && this.buttonIframe?.isOpen()) {
+      this.buttonIframe.close();
+      this.hidePopover(this.buttonElement);
+      this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.Button, false);
     }
   }
 
   /**
-   * Removes the inline menu list from the DOM if it is currently present.
+   * Closes the inline menu list if it is open. The element stays in the page, out of sight.
    */
   private closeInlineMenuList() {
-    if (this.listElement) {
-      this.listElement.remove();
-      void this.sendExtensionMessage("autofillOverlayElementClosed", {
-        overlayElement: AutofillOverlayElement.List,
-      });
+    if (this.listElement && this.listIframe?.isOpen()) {
+      this.listIframe.close();
+      this.hidePopover(this.listElement);
+      this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.List, false);
     }
   }
 
   /**
-   * Updates the position of both the inline menu button and inline menu list.
+   * Opens either the inline menu button or the inline menu list.
    */
-  private async appendInlineMenuElements({ overlayElement }: AutofillExtensionMessage) {
+  private async appendInlineMenuElements({
+    overlayElement,
+    isConnected,
+  }: AutofillExtensionMessage) {
     if (!this.inlineMenuEnabled) {
       return;
     }
 
     if (overlayElement === AutofillOverlayElement.Button) {
+      this.closeDisconnectedElement(this.buttonIframe, isConnected);
       return this.appendButtonElement();
     }
 
+    this.closeDisconnectedElement(this.listIframe, isConnected);
     return this.appendListElement();
   }
 
   /**
-   * Updates the position of the inline menu button.
+   * Closes an element that believes to be open while the background script does not know
+   * of its connection, so that opening it sets up a connection that works.
+   *
+   * @param iframe - The iframe of the inline menu element.
+   * @param isConnected - Whether the background script holds a connection to the element.
    */
-  private async appendButtonElement(): Promise<void> {
+  private closeDisconnectedElement(
+    iframe: AutofillInlineMenuButtonIframe | AutofillInlineMenuListIframe | undefined,
+    isConnected?: boolean,
+  ) {
+    if (isConnected === false && iframe?.isOpen() && iframe.hasStaleConnection()) {
+      iframe.close();
+    }
+  }
+
+  /**
+   * Opens the inline menu button, creating its element if that was not done ahead of time.
+   */
+  private appendButtonElement() {
     if (!this.buttonElement) {
       this.buttonElement = this.createButtonElement();
       this.updateCustomElementDefaultStyles(this.buttonElement);
     }
 
-    if (!(await this.isInlineMenuButtonVisible())) {
+    this.hasOpenedInlineMenu = true;
+    if (!this.buttonIframe?.isOpen() || !this.buttonElement.isConnected) {
       this.appendInlineMenuElementToDom(this.buttonElement);
-      this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.Button, true);
-      this.buttonElement.showPopover();
+      this.showPopover(this.buttonElement);
+      this.buttonIframe?.open();
     }
+    this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.Button, true);
   }
 
   /**
-   * Updates the position of the inline menu list.
+   * Opens the inline menu list, creating its element if that was not done ahead of time.
    */
-  private async appendListElement(): Promise<void> {
+  private appendListElement() {
     if (!this.listElement) {
       this.listElement = this.createListElement();
       this.updateCustomElementDefaultStyles(this.listElement);
     }
 
-    if (!(await this.isInlineMenuListVisible())) {
+    this.hasOpenedInlineMenu = true;
+    if (!this.listIframe?.isOpen() || !this.listElement.isConnected) {
       this.appendInlineMenuElementToDom(this.listElement);
-      this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.List, true);
-      this.listElement.showPopover();
+      this.showPopover(this.listElement);
+      this.listIframe?.open();
+    }
+    this.updateInlineMenuElementIsVisibleStatus(AutofillOverlayElement.List, true);
+  }
+
+  /**
+   * Places the element in the top layer, above whatever the page has put there so far.
+   *
+   * @param element - The inline menu element to show.
+   */
+  private showPopover(element: HTMLElement) {
+    try {
+      if (element.matches(":popover-open")) {
+        element.hidePopover();
+      }
+      element.showPopover();
+    } catch {
+      // An element that the page took out of the document cannot be shown as a popover.
+    }
+  }
+
+  /**
+   * Takes the element out of the top layer.
+   *
+   * @param element - The inline menu element to hide.
+   */
+  private hidePopover(element: HTMLElement) {
+    try {
+      if (element.matches(":popover-open")) {
+        element.hidePopover();
+      }
+    } catch {
+      // An element that the page took out of the document is not in the top layer.
     }
   }
 
@@ -281,12 +389,70 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
    * observe the menu container to ensure that the inline menu element is not
    * interfered with by any DOM changes.
    *
+   * An element that is already the last one within the container is left where it is.
+   * Moving an element makes its iframe load anew, unless the browser is able to move it
+   * with its state intact.
+   *
    * @param element - The inline menu element to append to the menu container.
    */
   private appendInlineMenuElementToDom(element: HTMLElement) {
     const containerElement = this.getInlineMenuContainerElement();
     this.observeContainerElement(containerElement);
-    containerElement.appendChild(element);
+    if (this.isInlineMenuElementInPlace(containerElement, element)) {
+      return;
+    }
+
+    this.moveElement(containerElement, element, null);
+  }
+
+  /**
+   * Identifies whether the element already closes off the container, either by itself or
+   * as the button that is followed by nothing but the list.
+   *
+   * @param containerElement - The element that contains the inline menu.
+   * @param element - The inline menu element to check.
+   */
+  private isInlineMenuElementInPlace(containerElement: HTMLElement, element: HTMLElement) {
+    if (!element.isConnected) {
+      return false;
+    }
+
+    const lastChild = containerElement.lastElementChild;
+    if (lastChild === element) {
+      return true;
+    }
+
+    return (
+      element === this.buttonElement &&
+      !!this.listElement &&
+      lastChild === this.listElement &&
+      this.listElement.previousElementSibling === element
+    );
+  }
+
+  /**
+   * Moves an element within the page, keeping its iframe loaded where the browser allows.
+   *
+   * @param containerElement - The element to place the element within.
+   * @param element - The element to move.
+   * @param referenceElement - The element to place the element ahead of, or `null` for the end.
+   */
+  private moveElement(
+    containerElement: HTMLElement,
+    element: Element,
+    referenceElement: Element | null,
+  ) {
+    const moveBefore = (containerElement as StateAwareParentNode).moveBefore;
+    if (element.isConnected && typeof moveBefore === "function") {
+      try {
+        moveBefore.call(containerElement, element, referenceElement);
+        return;
+      } catch {
+        // Not every move can keep the state of the element, in which case it is moved as usual.
+      }
+    }
+
+    containerElement.insertBefore(element, referenceElement);
   }
 
   /**
@@ -655,8 +821,12 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
       return;
     }
 
-    const buttonRefreshed = this.refreshPopoverTopLayerPosition(this.buttonElement);
-    const listRefreshed = this.refreshPopoverTopLayerPosition(this.listElement);
+    // The elements stay in the page while the inline menu is closed, and only belong in
+    // the top layer for as long as they are showing.
+    const buttonRefreshed =
+      !!this.buttonIframe?.isOpen() && this.refreshPopoverTopLayerPosition(this.buttonElement);
+    const listRefreshed =
+      !!this.listIframe?.isOpen() && this.refreshPopoverTopLayerPosition(this.listElement);
 
     if (buttonRefreshed || listRefreshed) {
       this.checkAndUpdateRefreshCount("topLayer");
@@ -747,7 +917,7 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
       if (!this.listElement) {
         return;
       }
-      containerElement.insertBefore(this.buttonElement, this.listElement);
+      this.moveElement(containerElement, this.buttonElement, this.listElement);
       return;
     }
 
@@ -785,7 +955,10 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
     const inlineMenuPosition: InlineMenuPosition = await this.sendExtensionMessage(
       "getAutofillInlineMenuPosition",
     );
-    const { button, list } = inlineMenuPosition;
+    const { button } = inlineMenuPosition;
+    // Where the list ends up is decided on the page, from the room there is around the
+    // field, so the page is asked rather than the background script.
+    const list = this.getPlacedListPosition() ?? inlineMenuPosition.list;
 
     if (!!button && this.elementAtCenterOfInlineMenuPosition(button) === lastChild) {
       this.closeInlineMenu();
@@ -796,6 +969,23 @@ export class AutofillInlineMenuContentService implements AutofillInlineMenuConte
       this.closeInlineMenu();
     }
   };
+
+  /**
+   * The position that the list currently takes up within the page, if it is being shown.
+   */
+  private getPlacedListPosition(): InlineMenuElementPosition | null {
+    const listRect = this.listIframe?.getIframeRect();
+    if (!listRect?.width || !listRect.height) {
+      return null;
+    }
+
+    return {
+      top: listRect.top,
+      left: listRect.left,
+      width: listRect.width,
+      height: listRect.height,
+    };
+  }
 
   /**
    * Returns the element present at the center of the inline menu position.

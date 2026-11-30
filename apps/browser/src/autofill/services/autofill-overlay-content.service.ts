@@ -15,6 +15,7 @@ import { CipherType } from "@bitwarden/common/vault/enums";
 import { ModifyLoginCipherFormData } from "../background/abstractions/overlay-notifications.background";
 import {
   FocusedFieldData,
+  InlineMenuListState,
   NewCardCipherData,
   NewIdentityCipherData,
   NewLoginCipherData,
@@ -37,6 +38,7 @@ import {
   currentlyInSandboxedIframe,
   debounce,
   elementIsFillableFormField,
+  elementIsInputElement,
   elementIsSelectElement,
   getAttributeBoolean,
   isReadonlyOrDisabledFormFieldElement,
@@ -66,6 +68,9 @@ import {
   targetedFormCategoryFillTypes,
 } from "./autofill-constants";
 
+/** How often the place of the focused field is checked on, in milliseconds. */
+const focusedFieldPositionCheckInterval = 150;
+
 export class AutofillOverlayContentService implements AutofillOverlayContentServiceInterface {
   pageDetailsUpdateRequired = false;
   private showInlineMenuIdentities: boolean = false;
@@ -85,8 +90,22 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
   private mostRecentlyFocusedField: ElementWithOpId<FormFieldElement> | null = null;
   private focusedFieldData: FocusedFieldData | null = null;
   private closeInlineMenuOnRedirectTimeout: number | NodeJS.Timeout | null = null;
-  private focusInlineMenuListTimeout: number | NodeJS.Timeout | null = null;
   private eventHandlersMemo: { [key: string]: EventListener } = {};
+  /** Mirrors what the inline menu list is presenting, as relayed by the background script. */
+  private inlineMenuListState: InlineMenuListState = { itemCount: 0, hasSelection: false };
+  private filterableFields: WeakMap<ElementWithOpId<FormFieldElement>, boolean> = new WeakMap();
+  /** The field that the user typed into since it was focused, which filters the inline menu list. */
+  private inlineMenuFilteredField: ElementWithOpId<FormFieldElement> | null = null;
+  /** The field that the user dismissed the inline menu on, until it is focused or clicked again. */
+  private inlineMenuDismissedField: ElementWithOpId<FormFieldElement> | null = null;
+  /** Set while the release of an Escape key that closed the list is yet to come. */
+  private isEscapeKeyClaimed = false;
+  private isInlineMenuPreparationRequested = false;
+  private inlineMenuPreparationTimeout: number | NodeJS.Timeout | null = null;
+  /** Tells when the focused field is hidden or taken out of the page. */
+  private focusedFieldObserver: IntersectionObserver | null = null;
+  /** Checks on where the focused field sits for as long as it holds the focus. */
+  private focusedFieldPositionInterval: number | NodeJS.Timeout | null = null;
   private readonly extensionMessageHandlers: AutofillOverlayContentExtensionMessageHandlers = {
     addNewVaultItemFromOverlay: ({ message }) => this.addNewVaultItem(message),
     focusMostRecentlyFocusedField: () => this.focusMostRecentlyFocusedField(),
@@ -107,6 +126,8 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
     getInlineMenuFormFieldData: ({ message }) =>
       this.handleGetInlineMenuFormFieldDataMessage(message),
     generatedPasswordModifyLogin: () => this.sendGeneratedPasswordModifyLogin(),
+    updateAutofillInlineMenuListState: ({ message }) =>
+      this.updateInlineMenuListState(message.listState),
   };
   private readonly loginFieldQualifiers: Record<string, CallableFunction> = {
     [AutofillFieldQualifier.username]: this.inlineMenuFieldQualificationService.isUsernameField,
@@ -221,8 +242,18 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       this.removeCachedFormFieldEventListeners(formFieldElement);
       formFieldElement.removeEventListener(EVENTS.BLUR, this.handleFormFieldBlurEvent);
       formFieldElement.removeEventListener(EVENTS.KEYUP, this.handleFormFieldKeyupEventAsListener);
+      formFieldElement.removeEventListener(EVENTS.KEYDOWN, this.handleFormFieldKeydownEvent, true);
     });
-    this.clearFocusInlineMenuListTimeout();
+    this.inlineMenuListState = { itemCount: 0, hasSelection: false };
+    this.inlineMenuDismissedField = null;
+    this.inlineMenuFilteredField = null;
+    this.isEscapeKeyClaimed = false;
+    this.unobserveFocusedField();
+    if (this.inlineMenuPreparationTimeout) {
+      globalThis.clearTimeout(this.inlineMenuPreparationTimeout);
+      this.inlineMenuPreparationTimeout = null;
+    }
+    this.isInlineMenuPreparationRequested = false;
     this.clearCloseInlineMenuOnRedirectTimeout();
 
     // Clear caches so that message handlers that arrive while monitoring is stopped
@@ -459,6 +490,9 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
 
     formFieldElement.addEventListener(EVENTS.BLUR, this.handleFormFieldBlurEvent);
     formFieldElement.addEventListener(EVENTS.KEYUP, this.handleFormFieldKeyupEventAsListener);
+    // Registered for the capture phase so that the keys that operate the inline menu
+    // list are claimed before the page gets to act on them.
+    formFieldElement.addEventListener(EVENTS.KEYDOWN, this.handleFormFieldKeydownEvent, true);
     formFieldElement.addEventListener(
       EVENTS.CLICK,
       this.handleFormFieldClickEvent(formFieldElement),
@@ -775,6 +809,7 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
    * is currently focused.
    */
   private handleFormFieldBlurEvent = () => {
+    this.unobserveFocusedField();
     void this.updateIsFieldCurrentlyFocused(false);
     void this.sendExtensionMessage("checkAutofillInlineMenuFocused");
   };
@@ -784,8 +819,128 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
   };
 
   /**
+   * Form field keydown event handler. Passes the keys that operate the inline menu list on
+   * to it, which lets the list be used like a native autocomplete dropdown: the arrow keys
+   * move the selection and Enter fills it, all while the field keeps the focus. Escape
+   * closes the list, and the control key together with the space bar opens it.
+   *
+   * The keys are only claimed when the list has something to act on. In particular, Enter
+   * keeps submitting the form for as long as nothing in the list is selected, and Escape
+   * is left to the page whenever there is no list to close.
+   *
+   * @param event - The keydown event.
+   */
+  private handleFormFieldKeydownEvent = (event: Event) => {
+    const keyboardEvent = event as globalThis.KeyboardEvent;
+    /**
+     * Reject synthetic events (not originating from the user agent)
+     */
+    if (!EventSecurity.isEventTrusted(keyboardEvent) || keyboardEvent.isComposing) {
+      return;
+    }
+
+    const eventCode = keyboardEvent.code;
+    const isOpenShortcut =
+      eventCode === "Space" &&
+      keyboardEvent.ctrlKey &&
+      !keyboardEvent.altKey &&
+      !keyboardEvent.metaKey &&
+      !keyboardEvent.shiftKey;
+    if (isOpenShortcut) {
+      const formFieldElement = keyboardEvent.currentTarget as ElementWithOpId<FormFieldElement>;
+      if (
+        !this.formFieldElements.has(formFieldElement) ||
+        isReadonlyOrDisabledFormFieldElement(formFieldElement)
+      ) {
+        return;
+      }
+
+      keyboardEvent.preventDefault();
+      keyboardEvent.stopImmediatePropagation();
+      if (!keyboardEvent.repeat) {
+        this.openInlineMenuListExplicitly(formFieldElement);
+      }
+      return;
+    }
+
+    if (
+      keyboardEvent.ctrlKey ||
+      keyboardEvent.altKey ||
+      keyboardEvent.metaKey ||
+      keyboardEvent.shiftKey
+    ) {
+      return;
+    }
+
+    const { itemCount, hasSelection } = this.inlineMenuListState;
+    if (eventCode === "Escape" && itemCount > 0) {
+      // The key closes the list and nothing else. A dialog that the field sits in, for
+      // one, stays open until the key is pressed again.
+      keyboardEvent.preventDefault();
+      keyboardEvent.stopImmediatePropagation();
+      this.isEscapeKeyClaimed = true;
+      this.dismissInlineMenu();
+      return;
+    }
+
+    if ((eventCode === "ArrowDown" || eventCode === "ArrowUp") && itemCount > 0) {
+      keyboardEvent.preventDefault();
+      keyboardEvent.stopImmediatePropagation();
+      void this.sendExtensionMessage("autofillInlineMenuKeyboardCommand", { key: eventCode });
+      return;
+    }
+
+    if ((eventCode === "Enter" || eventCode === "NumpadEnter") && hasSelection) {
+      keyboardEvent.preventDefault();
+      keyboardEvent.stopImmediatePropagation();
+      // The selection is spent once it has been filled. Clearing it right away keeps
+      // a second press of the key from being held back from the page.
+      this.inlineMenuListState = { itemCount, hasSelection: false };
+      void this.sendExtensionMessage("autofillInlineMenuKeyboardCommand", { key: "Enter" });
+    }
+  };
+
+  /**
+   * Closes the inline menu at the request of the user. It stays closed while they type on,
+   * until they ask for it again or come back to the field.
+   */
+  private dismissInlineMenu() {
+    this.inlineMenuDismissedField = this.mostRecentlyFocusedField;
+    this.inlineMenuListState = { itemCount: 0, hasSelection: false };
+    void this.sendExtensionMessage("closeAutofillInlineMenu", {
+      forceCloseInlineMenu: true,
+    });
+  }
+
+  /**
+   * Opens the inline menu list in full at the request of the user, whatever the field
+   * holds and whether or not the list was dismissed from it before.
+   *
+   * @param formFieldElement - The form field element that the list was asked for on.
+   */
+  private openInlineMenuListExplicitly(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    this.inlineMenuDismissedField = null;
+    void this.updateIsFieldCurrentlyFocused(true);
+    void this.updateMostRecentlyFocusedField(formFieldElement);
+    this.observeFocusedField(formFieldElement);
+    void this.sendExtensionMessage("openAutofillInlineMenu", { isOpeningFullInlineMenu: true });
+  }
+
+  /**
+   * Stores what the inline menu list is presenting, as relayed by the background script.
+   *
+   * @param listState - The state of the inline menu list.
+   */
+  private updateInlineMenuListState(listState?: InlineMenuListState) {
+    this.inlineMenuListState = {
+      itemCount: Number(listState?.itemCount) || 0,
+      hasSelection: !!listState?.hasSelection,
+    };
+  }
+
+  /**
    * Form field keyup event handler. Facilitates the ability to remove the
-   * autofill inline menu using the escape key, focusing the inline menu list using
+   * autofill inline menu using the escape key, opening the inline menu list using
    * the ArrowDown key, and ensuring that the inline menu is repositioned when
    * the form is submitted using the Enter key.
    *
@@ -801,9 +956,15 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
 
     const eventCode = event.code;
     if (eventCode === "Escape") {
-      void this.sendExtensionMessage("closeAutofillInlineMenu", {
-        forceCloseInlineMenu: true,
-      });
+      if (this.isEscapeKeyClaimed) {
+        // The key already closed the list on its way down, which is all it is meant to do.
+        this.isEscapeKeyClaimed = false;
+        event.stopImmediatePropagation();
+        return;
+      }
+
+      // Typing on must not bring back a list that the user just dismissed.
+      this.dismissInlineMenu();
       return;
     }
 
@@ -816,31 +977,26 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       event.preventDefault();
       event.stopPropagation();
 
-      void this.focusInlineMenuList();
+      void this.openInlineMenuListFromKeyboard();
     }
   };
 
   /**
-   * Triggers a focus of the inline menu list, if it is visible. If the list is not visible,
-   * the inline menu will be opened and the list will be focused after a short delay. Ensures
-   * that the inline menu list is focused when the user presses the down arrow key.
+   * Opens the inline menu list in full when the user presses the down arrow key within a
+   * field that is not presenting it. Once the list has something to offer, the arrow keys
+   * move its selection instead, which is handled as the key is pressed down.
    */
-  private async focusInlineMenuList() {
-    if (this.mostRecentlyFocusedField && !(await this.isInlineMenuListVisible())) {
-      if (isReadonlyOrDisabledFormFieldElement(this.mostRecentlyFocusedField)) {
-        return;
-      }
-      this.clearFocusInlineMenuListTimeout();
-      await this.updateMostRecentlyFocusedField(this.mostRecentlyFocusedField);
-      await this.sendExtensionMessage("openAutofillInlineMenu", { isOpeningFullInlineMenu: true });
-      this.focusInlineMenuListTimeout = globalThis.setTimeout(
-        () => this.sendExtensionMessage("focusAutofillInlineMenuList"),
-        125,
-      );
+  private async openInlineMenuListFromKeyboard() {
+    if (this.inlineMenuListState.itemCount > 0 || !this.mostRecentlyFocusedField) {
       return;
     }
 
-    void this.sendExtensionMessage("focusAutofillInlineMenuList");
+    if (isReadonlyOrDisabledFormFieldElement(this.mostRecentlyFocusedField)) {
+      return;
+    }
+
+    await this.updateMostRecentlyFocusedField(this.mostRecentlyFocusedField);
+    await this.sendExtensionMessage("openAutofillInlineMenu", { isOpeningFullInlineMenu: true });
   }
 
   /**
@@ -849,20 +1005,168 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
    * @param formFieldElement - The form field element that triggered the input event.
    */
   private handleFormFieldInputEvent = (formFieldElement: ElementWithOpId<FormFieldElement>) => {
-    return this.useEventHandlersMemo(
-      debounce(() => this.triggerFormFieldInput(formFieldElement), 100, true),
-      this.getFormFieldHandlerMemoIndex(formFieldElement, EVENTS.INPUT),
+    const memoIndex = this.getFormFieldHandlerMemoIndex(formFieldElement, EVENTS.INPUT);
+    if (this.eventHandlersMemo[memoIndex]) {
+      return this.eventHandlersMemo[memoIndex];
+    }
+
+    const debouncedInputHandler = debounce(
+      (isFilteringInlineMenuList: unknown) =>
+        this.triggerFormFieldInput(formFieldElement, isFilteringInlineMenuList === true),
+      100,
+      true,
     );
+
+    return this.useEventHandlersMemo((event: Event) => {
+      // The list has to keep up with every key stroke, so it is updated ahead of the
+      // debounced handling. Values set by a script are not something the user is
+      // searching for, which rules out both the page and our own fill.
+      const isFilteringInlineMenuList =
+        EventSecurity.isEventTrusted(event) && this.updateInlineMenuFilterQuery(formFieldElement);
+      debouncedInputHandler(isFilteringInlineMenuList);
+    }, memoIndex);
   };
+
+  /**
+   * Resolves the text that the inline menu list should be narrowed down to when the user
+   * types into the passed field. Only the fields that take a username qualify. The value of
+   * a password or verification code field is never used, including that of a password field
+   * that was switched over to showing its content.
+   *
+   * @param formFieldElement - The form field element to resolve the filter query for.
+   * @returns The value of the field, or `null` if it should not be used to filter the list.
+   */
+  private getInlineMenuFilterQuery(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    if (!elementIsInputElement(formFieldElement) || formFieldElement.type === "password") {
+      return null;
+    }
+
+    let isFilterableField = this.filterableFields.get(formFieldElement);
+    if (isFilterableField === undefined) {
+      const autofillFieldData = this.formFieldElements.get(formFieldElement);
+      const fillType = autofillFieldData?.inlineMenuFillType;
+      isFilterableField =
+        !!autofillFieldData &&
+        (fillType === CipherType.Login ||
+          fillType === InlineMenuFillTypes.AccountCreationUsername) &&
+        autofillFieldData.type !== "password" &&
+        autofillFieldData.accountCreationFieldType !== InlineMenuAccountCreationFieldType.Totp &&
+        !this.inlineMenuFieldQualificationService.isTotpField(autofillFieldData) &&
+        !this.inlineMenuFieldQualificationService.isCurrentPasswordField(autofillFieldData) &&
+        !this.inlineMenuFieldQualificationService.isNewPasswordField(autofillFieldData);
+      this.filterableFields.set(formFieldElement, isFilterableField);
+    }
+
+    return isFilterableField ? formFieldElement.value || "" : null;
+  }
+
+  /**
+   * Looks for the username that the form of the passed field already holds. A sign in that
+   * asks for the username first carries it over to the step that asks for the password,
+   * commonly in an input that is hidden from view. The same goes for a form whose username
+   * field was filled in before the password field was focused. Either way it says which
+   * account is being signed in to, and with that which of the logins to offer.
+   *
+   * This only applies to the fields that are filled by a login without taking the username
+   * themselves, which are those for the password and the verification code.
+   *
+   * @param formFieldElement - The form field element that was focused.
+   * @param autofillFieldData - Autofill field data captured from the form field element.
+   */
+  private getUsernameHint(
+    formFieldElement: ElementWithOpId<FormFieldElement>,
+    autofillFieldData?: AutofillField,
+  ): string | undefined {
+    const fillType = autofillFieldData?.inlineMenuFillType;
+    if (
+      !elementIsInputElement(formFieldElement) ||
+      (fillType !== CipherType.Login && fillType !== InlineMenuFillTypes.CurrentPasswordUpdate) ||
+      this.getInlineMenuFilterQuery(formFieldElement) !== null
+    ) {
+      return undefined;
+    }
+
+    // Without a form to go by, only an input that is plainly marked as the username is trusted.
+    const form = formFieldElement.form;
+    const scope: ParentNode = form ?? (formFieldElement.getRootNode() as Document | ShadowRoot);
+    const requiredConfidence = form ? 1 : 3;
+    const usernameInputTypes = new Set(["text", "email", "tel", "hidden"]);
+    const maxUsernameLength = 254;
+
+    let usernameHint: string | undefined;
+    let highestConfidence = 0;
+    const inputElements = scope.querySelectorAll<HTMLInputElement>("input");
+    for (let index = 0; index < inputElements.length; index++) {
+      const inputElement = inputElements[index];
+      const value = inputElement.value?.trim();
+      if (
+        inputElement === formFieldElement ||
+        !usernameInputTypes.has(inputElement.type) ||
+        !value ||
+        value.length > maxUsernameLength
+      ) {
+        continue;
+      }
+
+      const autocomplete = (inputElement.getAttribute("autocomplete") || "").toLowerCase();
+      const autocompleteTokens = autocomplete.split(/\s+/);
+      let confidence = 0;
+      if (autocompleteTokens.includes("username")) {
+        confidence = 4;
+      } else if (autocompleteTokens.includes("email")) {
+        confidence = 3;
+      } else if (inputElement.type === "email") {
+        confidence = 2;
+      } else if (/user|email|login|identifier/i.test(`${inputElement.name} ${inputElement.id}`)) {
+        confidence = 1;
+      }
+
+      if (confidence >= requiredConfidence && confidence > highestConfidence) {
+        highestConfidence = confidence;
+        usernameHint = value;
+      }
+    }
+
+    return usernameHint;
+  }
+
+  /**
+   * Narrows the inline menu list down to what was typed into the passed field.
+   *
+   * @param formFieldElement - The form field element that the user typed into.
+   * @returns Whether the value of the field is used to filter the list.
+   */
+  private updateInlineMenuFilterQuery(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    if (
+      isReadonlyOrDisabledFormFieldElement(formFieldElement) ||
+      formFieldElement === this.inlineMenuDismissedField
+    ) {
+      return false;
+    }
+
+    const filterQuery = this.getInlineMenuFilterQuery(formFieldElement);
+    if (filterQuery === null) {
+      return false;
+    }
+
+    this.inlineMenuFilteredField = formFieldElement;
+    void this.sendExtensionMessage("updateInlineMenuFilterQuery", { filterQuery });
+    return true;
+  }
 
   /**
    * Triggers when the form field element receives an input event. This method will
    * store the modified form element data for use when the user attempts to add a new
-   * vault item. It also acts to remove the inline menu list while the user is typing.
+   * vault item. It also acts to remove the inline menu list while the user is typing,
+   * unless what is typed is being used to filter the list.
    *
    * @param formFieldElement - The form field element that triggered the input event.
+   * @param isFilteringInlineMenuList - Identifies whether the typed value is filtering the list.
    */
-  private async triggerFormFieldInput(formFieldElement: ElementWithOpId<FormFieldElement>) {
+  private async triggerFormFieldInput(
+    formFieldElement: ElementWithOpId<FormFieldElement>,
+    isFilteringInlineMenuList = false,
+  ) {
     if (!elementIsFillableFormField(formFieldElement)) {
       return;
     }
@@ -871,7 +1175,7 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
     }
 
     this.storeModifiedFormElement(formFieldElement);
-    if (elementIsSelectElement(formFieldElement)) {
+    if (elementIsSelectElement(formFieldElement) || isFilteringInlineMenuList) {
       return;
     }
 
@@ -1002,6 +1306,8 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       return;
     }
 
+    this.inlineMenuDismissedField = null;
+
     if ((await this.isInlineMenuButtonVisible()) || (await this.isInlineMenuListVisible())) {
       return;
     }
@@ -1029,12 +1335,16 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
    * @param formFieldElement - The form field element that triggered the focus event.
    */
   private async triggerFormFieldFocusedAction(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    // Reset before anything is awaited, so that it only ever reflects what is typed from here on.
+    this.inlineMenuFilteredField = null;
     if (await this.isFieldCurrentlyFilling()) {
       return;
     }
     if (isReadonlyOrDisabledFormFieldElement(formFieldElement)) {
       return;
     }
+
+    this.inlineMenuDismissedField = null;
 
     if (this.pageDetailsUpdateRequired) {
       await this.sendExtensionMessage("bgCollectPageDetails", {
@@ -1050,9 +1360,24 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       return;
     }
 
-    await this.updateIsFieldCurrentlyFocused(true);
-    await this.updateMostRecentlyFocusedField(formFieldElement);
-    await this.sendExtensionMessage("openAutofillInlineMenu");
+    // The background script handles these in the order that they are sent, so there is no
+    // need to hold each one back until the one before it was answered.
+    void this.updateIsFieldCurrentlyFocused(true);
+    const focusedFieldUpdated = this.updateMostRecentlyFocusedField(formFieldElement);
+    this.observeFocusedField(formFieldElement);
+
+    // The steps above take a moment, in which the user may already have started typing.
+    // The background script could not act on that before it knew of the focused field.
+    const filterQuery =
+      this.inlineMenuFilteredField === formFieldElement
+        ? this.getInlineMenuFilterQuery(formFieldElement)
+        : null;
+    const inlineMenuOpened = filterQuery
+      ? this.sendExtensionMessage("openAutofillInlineMenu", { filterQuery })
+      : this.sendExtensionMessage("openAutofillInlineMenu");
+
+    await focusedFieldUpdated;
+    await inlineMenuOpened;
   }
 
   /**
@@ -1083,8 +1408,11 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
 
     this.mostRecentlyFocusedField = formFieldElement;
     const { paddingRight, paddingLeft } = globalThis.getComputedStyle(formFieldElement);
-    const { width, height, top, left } =
-      await this.getMostRecentlyFocusedFieldRects(formFieldElement);
+    // Measured right away rather than on the next frame, which is time that the inline
+    // menu would otherwise spend waiting before it can be placed.
+    const allFields = Array.from(this.formFieldElements.entries());
+    const { width, height, top, left } = formFieldElement.getBoundingClientRect();
+    const allFieldRects = allFields.map(([fieldElement]) => fieldElement.getBoundingClientRect());
     const autofillFieldData = this.formFieldElements.get(formFieldElement);
 
     this.focusedFieldData = {
@@ -1095,15 +1423,14 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       accountCreationFieldType: autofillFieldData?.accountCreationFieldType,
       focusedFieldForm: autofillFieldData?.form ?? undefined,
       focusedFieldOpid: autofillFieldData?.opid,
+      usernameHint: this.getUsernameHint(formFieldElement, autofillFieldData),
+      isPasswordField: this.isPasswordField(formFieldElement, autofillFieldData),
     };
 
-    const allFields = this.formFieldElements;
-    const allFieldsRect = [];
-
-    for (const key of allFields.keys()) {
-      const rect = await this.getMostRecentlyFocusedFieldRects(key);
-      allFieldsRect.push({ ...allFields.get(key), rect }); // Add the combined result to the array
-    }
+    const allFieldsRect = allFields.map(([, fieldData], fieldIndex) => ({
+      ...fieldData,
+      rect: allFieldRects[fieldIndex],
+    }));
 
     await this.sendExtensionMessage("updateFocusedFieldData", {
       focusedFieldData: this.focusedFieldData,
@@ -1112,61 +1439,122 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
   }
 
   /**
-   * Gets the bounding client rects for the most recently focused field. This method will
-   * attempt to use an intersection observer to get the most recently focused field's
-   * bounding client rects. If the intersection observer is not supported, or the
-   * intersection observer does not return a valid bounding client rect, the form
-   * field element's bounding client rect will be used.
+   * Identifies whether the passed field takes the password of a login. This includes a
+   * password field that was switched over to showing its content.
    *
-   * @param formFieldElement - The form field element that triggered the focus event.
+   * @param formFieldElement - The form field element to check.
+   * @param autofillFieldData - Autofill field data captured from the form field element.
    */
-  private async getMostRecentlyFocusedFieldRects(
+  private isPasswordField(
     formFieldElement: ElementWithOpId<FormFieldElement>,
+    autofillFieldData?: AutofillField,
   ) {
-    const focusedFieldRects =
-      await this.getBoundingClientRectFromIntersectionObserver(formFieldElement);
-    if (focusedFieldRects) {
-      return focusedFieldRects;
+    if (!elementIsInputElement(formFieldElement)) {
+      return false;
     }
 
-    return formFieldElement.getBoundingClientRect();
+    return (
+      formFieldElement.type === "password" ||
+      autofillFieldData?.type === "password" ||
+      (!!autofillFieldData &&
+        this.inlineMenuFieldQualificationService.isCurrentPasswordField(autofillFieldData))
+    );
   }
 
   /**
-   * Gets the bounds of the form field element from the IntersectionObserver API.
+   * Keeps an eye on the focused field for as long as it holds the focus. A page that signs
+   * the user in without loading anew tends to take the form away while one of its fields
+   * is still focused, and no blur event is fired for a field that goes that way. The
+   * inline menu would be left behind with nothing to be placed against.
    *
-   * @param formFieldElement - The form field element that triggered the focus event.
+   * @param formFieldElement - The form field element that holds the focus.
    */
-  private async getBoundingClientRectFromIntersectionObserver(
-    formFieldElement: ElementWithOpId<FormFieldElement>,
-  ): Promise<DOMRectReadOnly | null> {
-    if (!("IntersectionObserver" in globalThis) && !("IntersectionObserverEntry" in globalThis)) {
-      return null;
+  private observeFocusedField(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    this.unobserveFocusedField();
+    this.focusedFieldPositionInterval = globalThis.setInterval(
+      () => this.checkFocusedFieldPosition(formFieldElement),
+      focusedFieldPositionCheckInterval,
+    );
+
+    if (!("IntersectionObserver" in globalThis)) {
+      return;
     }
 
-    return new Promise((resolve) => {
-      const intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          let fieldBoundingClientRects: DOMRectReadOnly | null =
-            entries[0]?.boundingClientRect ?? null;
-          if (
-            fieldBoundingClientRects &&
-            (!fieldBoundingClientRects.width || !fieldBoundingClientRects.height)
-          ) {
-            fieldBoundingClientRects = null;
-          }
+    this.focusedFieldObserver = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry || entry.target !== this.mostRecentlyFocusedField) {
+        return;
+      }
 
-          intersectionObserver.disconnect();
-          resolve(fieldBoundingClientRects);
-        },
-        {
-          root: globalThis.document.body,
-          rootMargin: "0px",
-          threshold: 0.9999, // Safari doesn't seem to function properly with a threshold of 1
-        },
-      );
-      intersectionObserver.observe(formFieldElement);
+      const { width, height } = entry.boundingClientRect ?? {};
+      if (entry.target.isConnected && width > 0 && height > 0) {
+        return;
+      }
+
+      this.handleFocusedFieldGone();
     });
+    this.focusedFieldObserver.observe(formFieldElement);
+  }
+
+  private unobserveFocusedField() {
+    this.focusedFieldObserver?.disconnect();
+    this.focusedFieldObserver = null;
+    if (this.focusedFieldPositionInterval) {
+      globalThis.clearInterval(this.focusedFieldPositionInterval);
+      this.focusedFieldPositionInterval = null;
+    }
+  }
+
+  /**
+   * Checks whether the focused field still sits where the inline menu was placed against
+   * it. A page can move a field around without anything being scrolled or resized, most
+   * commonly while it is still loading: a field that is focused before the stylesheet of
+   * the page has been applied starts out in the corner and ends up somewhere else. The
+   * inline menu would be left behind at the place the field was first found at.
+   *
+   * @param formFieldElement - The form field element that holds the focus.
+   */
+  private checkFocusedFieldPosition(formFieldElement: ElementWithOpId<FormFieldElement>) {
+    if (formFieldElement !== this.mostRecentlyFocusedField) {
+      this.unobserveFocusedField();
+      return;
+    }
+
+    const placedRects = this.focusedFieldData?.focusedFieldRects;
+    if (!placedRects || formFieldElement === this.inlineMenuDismissedField) {
+      return;
+    }
+
+    const { top, left, width, height } = formFieldElement.getBoundingClientRect();
+    if (!width || !height) {
+      // The intersection observer deals with a field that is no longer there.
+      return;
+    }
+
+    const hasMoved =
+      Math.abs(top - (placedRects.top ?? top)) >= 1 ||
+      Math.abs(left - (placedRects.left ?? left)) >= 1 ||
+      Math.abs(width - (placedRects.width ?? width)) >= 1 ||
+      Math.abs(height - (placedRects.height ?? height)) >= 1;
+    if (hasMoved) {
+      // Stored right away, so that the same move is not acted on twice.
+      this.focusedFieldData = {
+        ...this.focusedFieldData,
+        focusedFieldRects: { top, left, width, height },
+      } as FocusedFieldData;
+      void this.handleOverlayRepositionEvent();
+    }
+  }
+
+  /**
+   * Handles the focused field having been hidden or taken out of the page, which is
+   * treated as the field having lost the focus without the inline menu being in use.
+   */
+  private handleFocusedFieldGone() {
+    this.unobserveFocusedField();
+    this.inlineMenuListState = { itemCount: 0, hasSelection: false };
+    void this.updateIsFieldCurrentlyFocused(false);
+    void this.sendExtensionMessage("closeAutofillInlineMenu", { forceCloseInlineMenu: true });
   }
 
   /**
@@ -1503,6 +1891,7 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
     }
 
     this.setupFormFieldElementEventListeners(formFieldElement);
+    this.requestInlineMenuPreparation();
     await this.setupFormSubmissionEventListeners(formFieldElement, autofillFieldData);
 
     if (
@@ -1511,6 +1900,25 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
     ) {
       await this.triggerFormFieldFocusedAction(formFieldElement);
     }
+  }
+
+  /**
+   * Asks for the inline menu to be put in place ahead of one of the fields being focused,
+   * so that it does not have to load at that point. The fields of a page are set up in
+   * bursts, for which asking once is enough. Asking again later on covers a page that
+   * has since thrown out what was put in place for it.
+   */
+  private requestInlineMenuPreparation() {
+    if (this.isInlineMenuPreparationRequested) {
+      return;
+    }
+
+    this.isInlineMenuPreparationRequested = true;
+    this.inlineMenuPreparationTimeout = globalThis.setTimeout(() => {
+      this.isInlineMenuPreparationRequested = false;
+      this.inlineMenuPreparationTimeout = null;
+    }, 1000);
+    void this.sendExtensionMessage("prepareAutofillInlineMenuForTab");
   }
 
   /**
@@ -1959,11 +2367,20 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
    * of the viewport, the inline menu will be closed.
    */
   private async checkIsMostRecentlyFocusedFieldWithinViewport() {
+    // A field that was taken out of the page or hidden reports bounds that are all zero,
+    // which would otherwise pass for a field sitting in the corner of the viewport.
+    if (!this.mostRecentlyFocusedField?.isConnected) {
+      return false;
+    }
+
     await this.updateMostRecentlyFocusedField(this.mostRecentlyFocusedField);
 
     const focusedFieldRectsTop = this.focusedFieldData?.focusedFieldRects?.top;
     const focusedFieldRectsHeight = this.focusedFieldData?.focusedFieldRects?.height;
     if (focusedFieldRectsTop == null || focusedFieldRectsHeight == null) {
+      return false;
+    }
+    if (!focusedFieldRectsHeight || !this.focusedFieldData?.focusedFieldRects?.width) {
       return false;
     }
     const focusedFieldRectsBottom = focusedFieldRectsTop + focusedFieldRectsHeight;
@@ -1974,15 +2391,6 @@ export class AutofillOverlayContentService implements AutofillOverlayContentServ
       focusedFieldRectsTop < viewportHeight &&
       focusedFieldRectsBottom <= viewportHeight
     );
-  }
-
-  /**
-   * Clears the timeout that triggers a debounced focus of the inline menu list.
-   */
-  private clearFocusInlineMenuListTimeout() {
-    if (this.focusInlineMenuListTimeout) {
-      globalThis.clearTimeout(this.focusInlineMenuListTimeout);
-    }
   }
 
   /**

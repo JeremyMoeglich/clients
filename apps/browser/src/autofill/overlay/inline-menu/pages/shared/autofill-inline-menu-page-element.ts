@@ -40,11 +40,7 @@ export class AutofillInlineMenuPageElement extends HTMLElement {
     translations: Record<string, string>,
     portKey: string,
   ): Promise<HTMLLinkElement> {
-    this.portKey = portKey;
-
-    this.translations = translations;
-    globalThis.document.documentElement.setAttribute("lang", this.getTranslation("locale"));
-    globalThis.document.head.title = this.getTranslation(`${elementName}PageTitle`);
+    this.setInlineMenuPageSession(elementName, translations, portKey);
 
     this.shadowDom.innerHTML = "";
     const linkElement = globalThis.document.createElement("link");
@@ -52,6 +48,26 @@ export class AutofillInlineMenuPageElement extends HTMLElement {
     linkElement.setAttribute("href", styleSheetUrl);
 
     return linkElement;
+  }
+
+  /**
+   * Takes on the details that the page is given each time the inline menu opens. The page
+   * stays loaded while the inline menu is closed, so this happens more than once.
+   *
+   * @param elementName - The name of the element, e.g. "button" or "list"
+   * @param translations - The translations to apply to the page
+   * @param portKey - Background generated key that allows the port to communicate with the background
+   */
+  protected setInlineMenuPageSession(
+    elementName: "button" | "list",
+    translations: Record<string, string>,
+    portKey: string,
+  ) {
+    this.portKey = portKey;
+
+    this.translations = translations;
+    globalThis.document.documentElement.setAttribute("lang", this.getTranslation("locale"));
+    globalThis.document.head.title = this.getTranslation(`${elementName}PageTitle`);
   }
 
   /**

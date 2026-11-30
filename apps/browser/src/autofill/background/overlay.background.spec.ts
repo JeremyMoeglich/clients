@@ -464,21 +464,33 @@ describe("OverlayBackground", () => {
   });
 
   describe("inline menu list port init message", () => {
-    it.each([true, false])(
-      "includes useLitComponents as %s when LitInlineMenuComponents is %s",
-      async (enabled) => {
-        overlayBackground.useLitInlineMenuComponents$ = of(enabled);
+    it("includes the filter query and how the list was opened", async () => {
+      overlayBackground["inlineMenuFilterQuery"] = "jer";
+      overlayBackground["isInlineMenuListOpenedExplicitly"] = true;
 
-        await initOverlayElementPorts({ initList: true, initButton: false });
+      await initOverlayElementPorts({ initList: true, initButton: false });
 
-        expect(listPortSpy.postMessage).toHaveBeenCalledWith(
-          expect.objectContaining({
-            command: "initAutofillInlineMenuList",
-            useLitComponents: enabled,
-          }),
-        );
-      },
-    );
+      expect(listPortSpy.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: "initAutofillInlineMenuList",
+          filterQuery: "jer",
+          openedExplicitly: true,
+        }),
+      );
+    });
+
+    it("does not send the list state to the button", async () => {
+      await initOverlayElementPorts({ initList: false, initButton: true });
+
+      expect(buttonPortSpy.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: "initAutofillInlineMenuButton",
+          ciphers: null,
+          filterQuery: undefined,
+          openedExplicitly: undefined,
+        }),
+      );
+    });
   });
 
   describe("when enableFillAssist is turned off", () => {
@@ -628,7 +640,7 @@ describe("OverlayBackground", () => {
       jest.useFakeTimers();
       tab = createChromeTabMock({ id: tabId });
       sender = mock<chrome.runtime.MessageSender>({ tab, frameId: middleFrameId });
-      overlayBackground["focusedFieldData"] = mock<FocusedFieldData>({
+      overlayBackground["focusedFieldData"] = createFocusedFieldDataMock({
         tabId,
         frameId: bottomFrameId,
       });
@@ -819,6 +831,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.Button,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -827,6 +840,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.List,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -849,6 +863,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.Button,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -857,6 +872,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.List,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -881,6 +897,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.Button,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -889,12 +906,14 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.List,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
           });
 
           it("skips updating the inline menu list if the focused field has a value and the user status is not unlocked", async () => {
+            overlayBackground["inlineMenuListPort"] = null;
             activeAccountStatusMock$.next(AuthenticationStatus.Locked);
             tabsSendMessageSpy.mockImplementation((_tab, message, _options) => {
               if (message.command === "checkFocusedFieldHasValue") {
@@ -912,6 +931,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.Button,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -920,6 +940,7 @@ describe("OverlayBackground", () => {
               {
                 command: "appendAutofillInlineMenuToDom",
                 overlayElement: AutofillOverlayElement.List,
+                isConnected: expect.any(Boolean),
               },
               { frameId: 0 },
             );
@@ -1099,6 +1120,84 @@ describe("OverlayBackground", () => {
     beforeEach(async () => {
       activeAccountStatusMock$.next(AuthenticationStatus.Unlocked);
       await initOverlayElementPorts();
+      // Connecting the list port collects the ciphers for its tab.
+      cipherService.getAllDecryptedForUrl.mockClear();
+    });
+
+    describe("keeping the ciphers tied to the page that shows them", () => {
+      const otherUrl = "https://another-website.com";
+      const otherTab = createChromeTabMock({ id: 20, url: otherUrl });
+      const otherCipher = mock<CipherView>({
+        id: "id-other",
+        name: "name-other",
+        type: CipherType.Login,
+        login: { username: "username-other", uri: otherUrl },
+      });
+
+      it("records the tab and url that the ciphers were collected for", async () => {
+        getTabFromCurrentWindowIdSpy.mockResolvedValueOnce(tab);
+        cipherService.getAllDecryptedForUrl.mockResolvedValue([loginCipher1]);
+
+        await overlayBackground.updateOverlayCiphers();
+        await flushPromises();
+
+        expect(overlayBackground["inlineMenuCiphersSource"]).toEqual({ tabId: tab.id, url });
+      });
+
+      it("collects the ciphers again when a list opens on a page they were not collected for", async () => {
+        overlayBackground["inlineMenuCiphers"] = new Map([["inline-menu-cipher-0", otherCipher]]);
+        overlayBackground["inlineMenuCiphersSource"] = { tabId: otherTab.id, url: otherUrl };
+        cipherService.getAllDecryptedForUrl.mockResolvedValue([loginCipher1]);
+
+        await initOverlayElementPorts({ initList: true, initButton: false });
+
+        expect(fillCipherPolicy.ciphersForUrl).toHaveBeenCalledWith(
+          url,
+          mockUserId,
+          CipherUse.UserFill,
+          { includeOtherTypes: [CipherType.Card, CipherType.Identity, CipherType.SshKey] },
+        );
+        expect(overlayBackground["inlineMenuCiphers"]).toStrictEqual(
+          new Map([["inline-menu-cipher-0", loginCipher1]]),
+        );
+        expect(overlayBackground["inlineMenuCiphersSource"]).toEqual({ tabId: tab.id, url });
+      });
+
+      it("keeps the ciphers when a list opens on the page they were collected for", async () => {
+        overlayBackground["inlineMenuCiphers"] = new Map([["inline-menu-cipher-0", loginCipher1]]);
+        overlayBackground["inlineMenuCiphersSource"] = { tabId: tab.id, url };
+
+        await initOverlayElementPorts({ initList: true, initButton: false });
+
+        expect(cipherService.getAllDecryptedForUrl).not.toHaveBeenCalled();
+      });
+
+      it("does not collect any ciphers for a list that opens while the vault is locked", async () => {
+        overlayBackground["inlineMenuCiphersSource"] = null;
+        activeAccountStatusMock$.next(AuthenticationStatus.Locked);
+
+        await initOverlayElementPorts({ initList: true, initButton: false });
+
+        expect(cipherService.getAllDecryptedForUrl).not.toHaveBeenCalled();
+      });
+
+      it("discards the ciphers of a lookup that a newer one superseded", async () => {
+        let resolveSlowLookup: (ciphers: CipherView[]) => void = () => {};
+        cipherService.getAllDecryptedForUrl
+          .mockReturnValueOnce(new Promise((resolve) => (resolveSlowLookup = resolve)))
+          .mockResolvedValueOnce([loginCipher1]);
+
+        const supersededLookup = overlayBackground["loadInlineMenuCiphers"](otherTab, true);
+        const currentLookup = overlayBackground["loadInlineMenuCiphers"](tab, true);
+        expect(await currentLookup).toBe(true);
+        resolveSlowLookup([otherCipher]);
+
+        expect(await supersededLookup).toBe(false);
+        expect(overlayBackground["inlineMenuCiphers"]).toStrictEqual(
+          new Map([["inline-menu-cipher-0", loginCipher1]]),
+        );
+        expect(overlayBackground["inlineMenuCiphersSource"]).toEqual({ tabId: tab.id, url });
+      });
     });
 
     it("skips updating the overlay ciphers if the user's auth status is not unlocked", async () => {
@@ -1155,8 +1254,8 @@ describe("OverlayBackground", () => {
       expect(cipherService.sortCiphersByLastUsedThenName).toHaveBeenCalled();
       expect(overlayBackground["inlineMenuCiphers"]).toStrictEqual(
         new Map([
-          ["inline-menu-cipher-0", cardCipher],
-          ["inline-menu-cipher-1", loginCipher1],
+          ["inline-menu-cipher-0", loginCipher1],
+          ["inline-menu-cipher-1", cardCipher],
         ]),
       );
     });
@@ -1203,8 +1302,8 @@ describe("OverlayBackground", () => {
       expect(cipherService.sortCiphersByLastUsedThenName).toHaveBeenCalled();
       expect(overlayBackground["inlineMenuCiphers"]).toStrictEqual(
         new Map([
-          ["inline-menu-cipher-0", cardCipher],
-          ["inline-menu-cipher-1", loginCipher1],
+          ["inline-menu-cipher-0", loginCipher1],
+          ["inline-menu-cipher-1", cardCipher],
         ]),
       );
     });
@@ -1235,6 +1334,7 @@ describe("OverlayBackground", () => {
             },
             id: "inline-menu-cipher-0",
             login: {
+              hasPassword: expect.any(Boolean),
               username: "username-1",
               passkey: null,
               totpField: false,
@@ -1327,7 +1427,7 @@ describe("OverlayBackground", () => {
               image: null,
               imageEnabled: true,
             },
-            id: "inline-menu-cipher-0",
+            id: "inline-menu-cipher-1",
             card: cardCipher.card.subTitle,
             name: cardCipher.name,
             reprompt: cardCipher.reprompt,
@@ -1406,7 +1506,7 @@ describe("OverlayBackground", () => {
                 image: null,
                 imageEnabled: true,
               },
-              id: "inline-menu-cipher-0",
+              id: "inline-menu-cipher-1",
               name: identityCipher.name,
               reprompt: identityCipher.reprompt,
               type: CipherType.Identity,
@@ -1424,8 +1524,9 @@ describe("OverlayBackground", () => {
                 image: "https://icons.bitwarden.com//jest-testing-website.com/icon.png",
                 imageEnabled: true,
               },
-              id: "inline-menu-cipher-1",
+              id: "inline-menu-cipher-0",
               login: {
+                hasPassword: expect.any(Boolean),
                 username: loginCipher1.login.username,
                 passkey: null,
                 totpField: false,
@@ -1548,6 +1649,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: passkeyCipher.login.username,
               passkey: {
                 rpName: passkeyCipher.login.fido2Credentials[0].rpName,
@@ -1570,6 +1672,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: passkeyCipher.login.username,
               passkey: null,
               totpField: false,
@@ -1589,6 +1692,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: loginCipher1.login.username,
               passkey: null,
               totpField: false,
@@ -1637,6 +1741,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: passkeyCipher.login.username,
               passkey: null,
               totpField: false,
@@ -1656,6 +1761,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: loginCipher1.login.username,
               passkey: null,
               totpField: false,
@@ -1704,6 +1810,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: passkeyCipher.login.username,
               passkey: null,
               totpField: false,
@@ -1723,6 +1830,7 @@ describe("OverlayBackground", () => {
             },
             accountCreationFieldType: undefined,
             login: {
+              hasPassword: expect.any(Boolean),
               username: loginCipher1.login.username,
               passkey: null,
               totpField: false,
@@ -1769,6 +1877,7 @@ describe("OverlayBackground", () => {
               },
               accountCreationFieldType: undefined,
               login: {
+                hasPassword: expect.any(Boolean),
                 username: loginCipher1.login.username,
                 passkey: null,
                 totpField: false,
@@ -1788,6 +1897,7 @@ describe("OverlayBackground", () => {
               },
               accountCreationFieldType: undefined,
               login: {
+                hasPassword: expect.any(Boolean),
                 username: loginCipher2.login.username,
                 passkey: null,
                 totpField: false,
@@ -2692,6 +2802,326 @@ describe("OverlayBackground", () => {
       });
     });
 
+    describe("updateInlineMenuFilterQuery message handler", () => {
+      let sender: chrome.runtime.MessageSender;
+
+      beforeEach(() => {
+        sender = mock<chrome.runtime.MessageSender>({
+          tab: createChromeTabMock({ id: 1, url: "https://jest-testing-website.com" }),
+          frameId: 0,
+        });
+        tabsSendMessageSpy.mockImplementation();
+        sendMockExtensionMessage(
+          { command: "updateFocusedFieldData", focusedFieldData: createFocusedFieldDataMock() },
+          sender,
+        );
+      });
+
+      it("narrows an open list down to the text typed into the focused field", async () => {
+        await initOverlayElementPorts();
+
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jer" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+          command: "updateAutofillInlineMenuListFilter",
+          filterQuery: "jer",
+          openedExplicitly: false,
+          usernameHint: "",
+          fillsPassword: false,
+          maxWidth: expect.any(Number),
+        });
+        expect(tabsSendMessageSpy).not.toHaveBeenCalledWith(
+          sender.tab,
+          {
+            command: "appendAutofillInlineMenuToDom",
+            overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
+          },
+          { frameId: 0 },
+        );
+      });
+
+      it("opens the list if it is not open and the inline menu is shown on field focus", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.OnFieldFocus);
+
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jer" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(overlayBackground["inlineMenuFilterQuery"]).toBe("jer");
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          sender.tab,
+          {
+            command: "appendAutofillInlineMenuToDom",
+            overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
+          },
+          { frameId: 0 },
+        );
+      });
+
+      it("leaves the list closed if the inline menu is only shown on button click", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.OnButtonClick);
+
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jer" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(tabsSendMessageSpy).not.toHaveBeenCalledWith(
+          sender.tab,
+          {
+            command: "appendAutofillInlineMenuToDom",
+            overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
+          },
+          { frameId: 0 },
+        );
+      });
+
+      it("ignores text typed into a frame that does not hold the focused field", async () => {
+        await initOverlayElementPorts();
+        const otherFrameSender = mock<chrome.runtime.MessageSender>({
+          tab: sender.tab,
+          frameId: 5,
+        });
+
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jer" },
+          otherFrameSender,
+        );
+        await flushPromises();
+
+        expect(overlayBackground["inlineMenuFilterQuery"]).toBe("");
+        expect(listPortSpy.postMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ command: "updateAutofillInlineMenuListFilter" }),
+        );
+      });
+
+      it("ignores the values written into the field while it is being filled", async () => {
+        await initOverlayElementPorts();
+        sendMockExtensionMessage({
+          command: "updateIsFieldCurrentlyFilling",
+          isFieldCurrentlyFilling: true,
+        });
+
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jeremy@example.com" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(overlayBackground["inlineMenuFilterQuery"]).toBe("");
+      });
+
+      it("keeps the list open when the field gained its value while the inline menu was opening", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.OnFieldFocus);
+        await initOverlayElementPorts();
+        overlayBackground["isInlineMenuListVisible"] = true;
+        jest.spyOn(overlayBackground as any, "checkFocusedFieldHasValue").mockResolvedValue(true);
+
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "j" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(tabsSendMessageSpy).not.toHaveBeenCalledWith(
+          sender.tab,
+          { command: "closeAutofillInlineMenu", overlayElement: AutofillOverlayElement.List },
+          { frameId: 0 },
+        );
+        expect(overlayBackground["inlineMenuFilterQuery"]).toBe("j");
+      });
+
+      it("opens the list filtered when the request to open it carries what was typed", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.OnFieldFocus);
+        jest.spyOn(overlayBackground as any, "checkFocusedFieldHasValue").mockResolvedValue(true);
+
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu", filterQuery: "jm" }, sender);
+        await flushPromises();
+
+        expect(overlayBackground["inlineMenuFilterQuery"]).toBe("jm");
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          sender.tab,
+          {
+            command: "appendAutofillInlineMenuToDom",
+            overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
+          },
+          { frameId: 0 },
+        );
+      });
+
+      it("closes the list when a field that already has a value is focused", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.OnFieldFocus);
+        await initOverlayElementPorts();
+        overlayBackground["isInlineMenuListVisible"] = true;
+        jest.spyOn(overlayBackground as any, "checkFocusedFieldHasValue").mockResolvedValue(true);
+
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+        await flushPromises();
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          sender.tab,
+          { command: "closeAutofillInlineMenu", overlayElement: AutofillOverlayElement.List },
+          { frameId: 0 },
+        );
+      });
+
+      it("tells an open list which account the form of the newly focused field is for", async () => {
+        await initOverlayElementPorts();
+        jest.spyOn(overlayBackground as any, "checkFocusedFieldHasValue").mockResolvedValue(false);
+
+        sendMockExtensionMessage(
+          {
+            command: "updateFocusedFieldData",
+            focusedFieldData: createFocusedFieldDataMock({ usernameHint: "jmoeglich" }),
+          },
+          sender,
+        );
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+          command: "updateAutofillInlineMenuListFilter",
+          filterQuery: "",
+          openedExplicitly: false,
+          usernameHint: "jmoeglich",
+          fillsPassword: false,
+          maxWidth: expect.any(Number),
+        });
+      });
+
+      it("hands the account that the form is for to a list that opens", async () => {
+        jest.spyOn(overlayBackground as any, "checkFocusedFieldHasValue").mockResolvedValue(false);
+        sendMockExtensionMessage(
+          {
+            command: "updateFocusedFieldData",
+            focusedFieldData: createFocusedFieldDataMock({ usernameHint: "jmoeglich" }),
+          },
+          sender,
+        );
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+        await flushPromises();
+
+        await initOverlayElementPorts({ initList: true, initButton: false });
+
+        expect(listPortSpy.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            command: "initAutofillInlineMenuList",
+            usernameHint: "jmoeglich",
+          }),
+        );
+      });
+
+      it("shows the list unfiltered again once the user asks for it directly", async () => {
+        await initOverlayElementPorts();
+        sendMockExtensionMessage(
+          { command: "updateInlineMenuFilterQuery", filterQuery: "jer" },
+          sender,
+        );
+        await flushPromises();
+
+        sendMockExtensionMessage(
+          { command: "openAutofillInlineMenu", isOpeningFullInlineMenu: true },
+          sender,
+        );
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+          command: "updateAutofillInlineMenuListFilter",
+          filterQuery: "",
+          openedExplicitly: true,
+          usernameHint: "",
+          fillsPassword: false,
+          maxWidth: expect.any(Number),
+        });
+      });
+    });
+
+    describe("autofillInlineMenuKeyboardCommand message handler", () => {
+      let sender: chrome.runtime.MessageSender;
+
+      beforeEach(async () => {
+        sender = mock<chrome.runtime.MessageSender>({
+          tab: createChromeTabMock({ id: 1, url: "https://jest-testing-website.com" }),
+          frameId: 0,
+        });
+        tabsSendMessageSpy.mockImplementation();
+        sendMockExtensionMessage(
+          { command: "updateFocusedFieldData", focusedFieldData: createFocusedFieldDataMock() },
+          sender,
+        );
+        await initOverlayElementPorts();
+        overlayBackground["isInlineMenuListVisible"] = true;
+      });
+
+      it.each(["ArrowDown", "ArrowUp", "Enter"])(
+        "passes the %s key on to the list",
+        async (key) => {
+          sendMockExtensionMessage({ command: "autofillInlineMenuKeyboardCommand", key }, sender);
+          await flushPromises();
+
+          expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+            command: "autofillInlineMenuListKeyboardCommand",
+            key,
+          });
+        },
+      );
+
+      it("ignores keys that do not operate the list", async () => {
+        sendMockExtensionMessage(
+          { command: "autofillInlineMenuKeyboardCommand", key: "Delete" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ command: "autofillInlineMenuListKeyboardCommand" }),
+        );
+      });
+
+      it("ignores keys while the list is not visible", async () => {
+        overlayBackground["isInlineMenuListVisible"] = false;
+
+        sendMockExtensionMessage(
+          { command: "autofillInlineMenuKeyboardCommand", key: "Enter" },
+          sender,
+        );
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ command: "autofillInlineMenuListKeyboardCommand" }),
+        );
+      });
+
+      it("ignores keys pressed in a frame that does not hold the focused field", async () => {
+        const otherFrameSender = mock<chrome.runtime.MessageSender>({
+          tab: sender.tab,
+          frameId: 5,
+        });
+
+        sendMockExtensionMessage(
+          { command: "autofillInlineMenuKeyboardCommand", key: "Enter" },
+          otherFrameSender,
+        );
+        await flushPromises();
+
+        expect(listPortSpy.postMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ command: "autofillInlineMenuListKeyboardCommand" }),
+        );
+      });
+    });
+
     describe("openAutofillInlineMenu message handler", () => {
       let sender: chrome.runtime.MessageSender;
       const topFrameSendOptions = { frameId: 0 };
@@ -2720,6 +3150,7 @@ describe("OverlayBackground", () => {
           {
             command: "appendAutofillInlineMenuToDom",
             overlayElement: AutofillOverlayElement.Button,
+            isConnected: expect.any(Boolean),
           },
           topFrameSendOptions,
         );
@@ -2728,6 +3159,7 @@ describe("OverlayBackground", () => {
           {
             command: "appendAutofillInlineMenuToDom",
             overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
           },
           topFrameSendOptions,
         );
@@ -2751,6 +3183,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.Button,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2759,6 +3192,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.List,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2789,6 +3223,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.Button,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2797,6 +3232,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.List,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2835,6 +3271,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.Button,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2843,6 +3280,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.List,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2870,6 +3308,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.Button,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -2878,6 +3317,7 @@ describe("OverlayBackground", () => {
             {
               command: "appendAutofillInlineMenuToDom",
               overlayElement: AutofillOverlayElement.List,
+              isConnected: expect.any(Boolean),
             },
             topFrameSendOptions,
           );
@@ -3577,7 +4017,7 @@ describe("OverlayBackground", () => {
         sendMockExtensionMessage(
           {
             command: "updateFocusedFieldData",
-            focusedFieldData: mock<FocusedFieldData>(),
+            focusedFieldData: createFocusedFieldDataMock(),
           },
           mock<chrome.runtime.MessageSender>({ tab: buttonMessageConnectorSpy.sender.tab }),
         );
@@ -3595,6 +4035,7 @@ describe("OverlayBackground", () => {
           {
             command: "appendAutofillInlineMenuToDom",
             overlayElement: AutofillOverlayElement.List,
+            isConnected: expect.any(Boolean),
           },
           { frameId: 0 },
         );
@@ -3622,9 +4063,14 @@ describe("OverlayBackground", () => {
         const menuPosition = overlayBackground["getInlineMenuListPosition"](subframe);
 
         expect(menuPosition).toEqual({
-          width: "49px",
-          top: "366px",
+          top: "370px",
           left: "1271px",
+        });
+        expect(overlayBackground["inlineMenuListAnchor"]).toEqual({
+          top: 302,
+          bottom: 366,
+          left: 1271,
+          right: 1320,
         });
         expect(buttonPosition).toEqual({
           width: "23px",
@@ -3706,9 +4152,14 @@ describe("OverlayBackground", () => {
         const buttonPosition = overlayBackground["getInlineMenuButtonPosition"](subframe);
         const menuPosition = overlayBackground["getInlineMenuListPosition"](subframe);
         expect(menuPosition).toEqual({
-          width: "1164px",
-          top: "366px",
+          top: "370px",
           left: "1042px",
+        });
+        expect(overlayBackground["inlineMenuListAnchor"]).toEqual({
+          top: 302,
+          bottom: 366,
+          left: 1042,
+          right: 2206,
         });
         expect(buttonPosition).toEqual({
           width: "23px",
@@ -3893,6 +4344,29 @@ describe("OverlayBackground", () => {
       it("ignores the fill request if the overlay cipher id is not provided", async () => {
         sendPortMessage(listMessageConnectorSpy, {
           command: "fillAutofillInlineMenuCipher",
+          portKey,
+        });
+        await flushPromises();
+
+        expect(autofillService.isPasswordRepromptRequired).not.toHaveBeenCalled();
+        expect(autofillOrchestrator.fillCipher).not.toHaveBeenCalled();
+      });
+
+      it("ignores the fill request if the ciphers were since collected for another tab", async () => {
+        overlayBackground["pageDetailsForTab"][sender.tab.id] = new Map([
+          [sender.frameId, { frameId: sender.frameId, tab: sender.tab, details: pageDetails }],
+        ]);
+        overlayBackground["inlineMenuCiphers"] = new Map([
+          ["inline-menu-cipher-1", mock<CipherView>({ id: "inline-menu-cipher-1" })],
+        ]);
+        overlayBackground["inlineMenuCiphersSource"] = {
+          tabId: sender.tab.id + 1,
+          url: "https://another-website.com",
+        };
+
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "fillAutofillInlineMenuCipher",
+          inlineMenuCipherId: "inline-menu-cipher-1",
           portKey,
         });
         await flushPromises();
@@ -4408,6 +4882,116 @@ describe("OverlayBackground", () => {
       });
     });
 
+    describe("updateAutofillInlineMenuListState message handler", () => {
+      const listState = { itemCount: 2, hasSelection: true };
+
+      beforeEach(() => {
+        tabsSendMessageSpy.mockResolvedValue(undefined);
+        overlayBackground["focusedFieldData"] = createFocusedFieldDataMock({
+          tabId: 1,
+          frameId: 3,
+        });
+      });
+
+      it("relays the state of the list to the frame of the focused field", () => {
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          { id: 1 },
+          { command: "updateAutofillInlineMenuListState", listState },
+          { frameId: 3 },
+        );
+      });
+
+      it("does not relay a state that did not change", () => {
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+        tabsSendMessageSpy.mockClear();
+
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+
+        expect(tabsSendMessageSpy).not.toHaveBeenCalled();
+      });
+
+      it("never reports a selection for a list that has no items", () => {
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState: { itemCount: 0, hasSelection: true },
+          portKey,
+        });
+
+        expect(overlayBackground["inlineMenuListState"]).toEqual({
+          itemCount: 0,
+          hasSelection: false,
+        });
+      });
+
+      it("clears the state once the list is removed from the page", () => {
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+
+        sendMockExtensionMessage(
+          {
+            command: "autofillOverlayElementClosed",
+            overlayElement: AutofillOverlayElement.List,
+          },
+          sender,
+        );
+
+        expect(overlayBackground["inlineMenuListState"]).toEqual({
+          itemCount: 0,
+          hasSelection: false,
+        });
+        expect(tabsSendMessageSpy).toHaveBeenLastCalledWith(
+          { id: 1 },
+          {
+            command: "updateAutofillInlineMenuListState",
+            listState: { itemCount: 0, hasSelection: false },
+          },
+          { frameId: 3 },
+        );
+      });
+
+      it("clears the state once the list port disconnects", () => {
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListState",
+          listState,
+          portKey,
+        });
+
+        triggerPortOnDisconnectEvent(listPortSpy);
+
+        expect(tabsSendMessageSpy).toHaveBeenLastCalledWith(
+          { id: 1 },
+          {
+            command: "updateAutofillInlineMenuListState",
+            listState: { itemCount: 0, hasSelection: false },
+          },
+          { frameId: 3 },
+        );
+      });
+    });
+
     describe("updateAutofillInlineMenuListHeight message handler", () => {
       it("sends a message to the list port to update the menu iframe position", () => {
         sendPortMessage(listMessageConnectorSpy, {
@@ -4435,6 +5019,22 @@ describe("OverlayBackground", () => {
 
         expect(overlayBackground["inlineMenuPosition"]).toStrictEqual({
           list: { height: 100, top: 1, left: 2, width: 3 },
+        });
+      });
+
+      it("updates the inline menu position property's list width value", () => {
+        overlayBackground["inlineMenuPosition"] = {
+          list: { height: 50, top: 1, left: 2, width: 3 },
+        };
+
+        sendPortMessage(listMessageConnectorSpy, {
+          command: "updateAutofillInlineMenuListHeight",
+          styles: { height: "100px", width: "240px" },
+          portKey,
+        });
+
+        expect(overlayBackground["inlineMenuPosition"]).toStrictEqual({
+          list: { height: 100, top: 1, left: 2, width: 240 },
         });
       });
     });
@@ -4663,14 +5263,101 @@ describe("OverlayBackground", () => {
       expect(portKeyForTabSpy[port.sender.tab.id]).toHaveLength(12);
     });
 
-    it("stores an existing overlay port so that it can be disconnected at a later time", async () => {
-      overlayBackground["inlineMenuButtonPort"] = mock<chrome.runtime.Port>();
+    it("disconnects an existing overlay port at once when a new one takes its place", async () => {
+      const replacedPort = mock<chrome.runtime.Port>();
+      const replacedMessageConnectorPort = mock<chrome.runtime.Port>();
+      overlayBackground["inlineMenuButtonPort"] = replacedPort;
+      overlayBackground["inlineMenuButtonMessageConnectorPort"] = replacedMessageConnectorPort;
 
       await initOverlayElementPorts({ initList: false, initButton: true });
       await flushPromises();
 
-      expect(overlayBackground["expiredPorts"].length).toBe(1);
+      expect(replacedPort.disconnect).toHaveBeenCalled();
+      expect(replacedMessageConnectorPort.disconnect).toHaveBeenCalled();
+      expect(overlayBackground["inlineMenuButtonPort"]).toBe(buttonPortSpy);
+      expect(overlayBackground["expiredPorts"]).toHaveLength(0);
     });
+
+    it("is not taken down by the disconnect of an overlay port that was already replaced", async () => {
+      await initOverlayElementPorts();
+      const replacedPort = createPortSpyMock(AutofillOverlayPort.List);
+
+      overlayBackground["handlePortOnDisconnect"](replacedPort);
+
+      expect(overlayBackground["inlineMenuListPort"]).toBe(listPortSpy);
+      expect(overlayBackground["inlineMenuListMessageConnectorPort"]).toBe(listMessageConnectorSpy);
+    });
+
+    it("lets the inline menu element know once the page within it has reported in", async () => {
+      await initOverlayElementPorts();
+      const pagePortKey = "pagePortKey";
+      portKeyForTabSpy[listMessageConnectorSpy.sender.tab.id] = pagePortKey;
+      (listPortSpy.postMessage as jest.Mock).mockClear();
+      (buttonPortSpy.postMessage as jest.Mock).mockClear();
+
+      sendPortMessage(listMessageConnectorSpy, {
+        command: "autofillInlineMenuPageReady",
+        portKey: pagePortKey,
+      });
+      expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+        command: "autofillInlineMenuPageReady",
+      });
+      expect(buttonPortSpy.postMessage).not.toHaveBeenCalled();
+
+      sendPortMessage(buttonMessageConnectorSpy, {
+        command: "autofillInlineMenuPageReady",
+        portKey: pagePortKey,
+      });
+      expect(buttonPortSpy.postMessage).toHaveBeenCalledWith({
+        command: "autofillInlineMenuPageReady",
+      });
+    });
+
+    it("tells the inline menu list whether the focused field takes the password and how wide it may get", async () => {
+      activeAccountStatusMock$.next(AuthenticationStatus.Unlocked);
+      const sender = mock<chrome.runtime.MessageSender>({
+        tab: createChromeTabMock({ id: 1 }),
+        frameId: 0,
+      });
+      sendMockExtensionMessage(
+        {
+          command: "updateFocusedFieldData",
+          focusedFieldData: createFocusedFieldDataMock({
+            isPasswordField: true,
+            focusedFieldRects: { top: 100, left: 100, width: 260, height: 40 },
+          }),
+        },
+        sender,
+      );
+      sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+      await flushPromises();
+
+      await initOverlayElementPorts({ initList: true, initButton: false });
+      await flushPromises();
+
+      expect(listPortSpy.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: "initAutofillInlineMenuList",
+          fillsPassword: true,
+          maxWidth: 260,
+        }),
+      );
+    });
+
+    it.each([
+      [120, 220],
+      [260, 260],
+      [640, 300],
+    ])(
+      "keeps the list of a field that is %spx wide to no more than %spx",
+      async (fieldWidth, maxWidth) => {
+        overlayBackground["focusedFieldData"] = createFocusedFieldDataMock({
+          focusedFieldRects: { top: 100, left: 100, width: fieldWidth, height: 40 },
+        });
+
+        expect(overlayBackground["getInlineMenuListMaxWidth"]()).toBe(maxWidth);
+      },
+    );
 
     it("generates a password for the password generator view", async () => {
       activeAccountStatusMock$.next(AuthenticationStatus.Unlocked);
@@ -4773,6 +5460,198 @@ describe("OverlayBackground", () => {
 
       expect(overlayBackground["inlineMenuListPort"]).toBeNull();
       expect(overlayBackground["inlineMenuButtonPort"]).toBeNull();
+    });
+
+    it("takes the element of the disconnected port to no longer be showing", async () => {
+      await initOverlayElementPorts();
+      overlayBackground["isInlineMenuButtonVisible"] = true;
+      overlayBackground["isInlineMenuListVisible"] = true;
+
+      triggerPortOnDisconnectEvent(buttonPortSpy);
+
+      expect(overlayBackground["isInlineMenuButtonVisible"]).toBe(false);
+      expect(overlayBackground["isInlineMenuListVisible"]).toBe(true);
+
+      triggerPortOnDisconnectEvent(listPortSpy);
+
+      expect(overlayBackground["isInlineMenuListVisible"]).toBe(false);
+    });
+
+    it("lets go of the connection to the page of a list that disconnected", async () => {
+      await initOverlayElementPorts();
+
+      triggerPortOnDisconnectEvent(listPortSpy);
+
+      expect(listMessageConnectorSpy.disconnect).toHaveBeenCalled();
+      expect(overlayBackground["inlineMenuListMessageConnectorPort"]).toBeNull();
+    });
+  });
+
+  describe("keeping the inline menu elements in the page between the times they are shown", () => {
+    const tab = createChromeTabMock({ id: 1 });
+    let sender: chrome.runtime.MessageSender;
+
+    beforeEach(() => {
+      sender = mock<chrome.runtime.MessageSender>({ tab, frameId: 0 });
+    });
+
+    describe("prepareAutofillInlineMenuForTab message handler", () => {
+      it("has the top frame of the tab put the inline menu elements in place", async () => {
+        sendMockExtensionMessage(
+          { command: "prepareAutofillInlineMenuForTab" },
+          mock<chrome.runtime.MessageSender>({ tab, frameId: 4 }),
+        );
+        await flushPromises();
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          tab,
+          { command: "prepareAutofillInlineMenu" },
+          { frameId: 0 },
+        );
+      });
+
+      it("leaves the page alone when the inline menu is turned off", async () => {
+        inlineMenuVisibilityMock$.next(AutofillOverlayVisibility.Off);
+
+        sendMockExtensionMessage({ command: "prepareAutofillInlineMenuForTab" }, sender);
+        await flushPromises();
+
+        expect(tabsSendMessageSpy).not.toHaveBeenCalledWith(
+          tab,
+          { command: "prepareAutofillInlineMenu" },
+          { frameId: 0 },
+        );
+      });
+    });
+
+    describe("opening the inline menu elements", () => {
+      const openInlineMenu = async (focusedFieldData: FocusedFieldData) => {
+        sendMockExtensionMessage({ command: "updateFocusedFieldData", focusedFieldData }, sender);
+        sendMockExtensionMessage({ command: "openAutofillInlineMenu" }, sender);
+        await flushPromises();
+      };
+      const appendMessage = (overlayElement: string, isConnected: boolean) => [
+        tab,
+        { command: "appendAutofillInlineMenuToDom", overlayElement, isConnected },
+        { frameId: 0 },
+      ];
+
+      it("tells a tab that it holds no connection to its inline menu elements", async () => {
+        await openInlineMenu(createFocusedFieldDataMock({ tabId: tab.id, frameId: 0 }));
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          ...appendMessage(AutofillOverlayElement.List, false),
+        );
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          ...appendMessage(AutofillOverlayElement.Button, false),
+        );
+      });
+
+      it("tells a tab that its inline menu elements are still connected", async () => {
+        await initOverlayElementPorts();
+        tabsSendMessageSpy.mockClear();
+
+        await openInlineMenu(createFocusedFieldDataMock({ tabId: tab.id, frameId: 0 }));
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          ...appendMessage(AutofillOverlayElement.List, true),
+        );
+      });
+
+      it("does not take the connection of another tab for that of the tab being opened in", async () => {
+        await initOverlayElementPorts();
+        (listPortSpy.sender as any).tab = createChromeTabMock({ id: 99 });
+        tabsSendMessageSpy.mockClear();
+
+        await openInlineMenu(createFocusedFieldDataMock({ tabId: tab.id, frameId: 0 }));
+
+        expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+          ...appendMessage(AutofillOverlayElement.List, false),
+        );
+      });
+
+      it.each([
+        ["was hidden or taken out of the page", { top: 0, left: 0, width: 0, height: 0 }],
+        ["has no height", { top: 40, left: 40, width: 200, height: 0 }],
+        ["has no width", { top: 40, left: 40, width: 0, height: 30 }],
+      ])(
+        "closes the inline menu rather than placing it against a field that %s",
+        async (_, focusedFieldRects) => {
+          await openInlineMenu(
+            createFocusedFieldDataMock({ tabId: tab.id, frameId: 0, focusedFieldRects }),
+          );
+
+          expect(tabsSendMessageSpy).toHaveBeenCalledWith(
+            tab,
+            { command: "closeAutofillInlineMenu", overlayElement: undefined },
+            { frameId: 0 },
+          );
+          expect(tabsSendMessageSpy).not.toHaveBeenCalledWith(
+            tab,
+            expect.objectContaining({ command: "appendAutofillInlineMenuToDom" }),
+            { frameId: 0 },
+          );
+        },
+      );
+
+      it("works out where the frame of the focused field sits when that is not known", async () => {
+        const frameId = 7;
+        sender = mock<chrome.runtime.MessageSender>({ tab, frameId, url: "https://frame.test/" });
+        delete subFrameOffsetsSpy[tab.id];
+        getFrameDetailsSpy.mockImplementation(({ frameId: requestedFrameId }: any) =>
+          Promise.resolve(
+            requestedFrameId === frameId
+              ? { frameId, parentFrameId: 0, url: "https://frame.test/", documentId: "doc" }
+              : { frameId: 0, parentFrameId: -1, url: "https://top.test/", documentId: "top" },
+          ),
+        );
+        tabsSendMessageSpy.mockImplementation((_tab, message) =>
+          Promise.resolve(
+            message.command === "getSubFrameOffsets" ? { top: 60, left: 260 } : undefined,
+          ),
+        );
+        await initOverlayElementPorts();
+        (listPortSpy.postMessage as jest.Mock).mockClear();
+
+        await openInlineMenu(
+          createFocusedFieldDataMock({
+            tabId: tab.id,
+            frameId,
+            focusedFieldRects: { top: 100, left: 20, width: 200, height: 30 },
+          }),
+        );
+        await flushPromises();
+
+        expect(subFrameOffsetsSpy[tab.id].get(frameId)).toEqual(
+          expect.objectContaining({ top: 60, left: 260 }),
+        );
+        expect(listPortSpy.postMessage).toHaveBeenCalledWith({
+          command: "updateAutofillInlineMenuPosition",
+          styles: { top: "194px", left: "280px" },
+          anchor: { top: 160, bottom: 190, left: 280, right: 480 },
+        });
+      });
+
+      it("does not place the inline menu for a field in a frame whose place cannot be worked out", async () => {
+        const frameId = 7;
+        sender = mock<chrome.runtime.MessageSender>({ tab, frameId, url: "https://frame.test/" });
+        delete subFrameOffsetsSpy[tab.id];
+        getFrameDetailsSpy.mockResolvedValue({
+          frameId,
+          parentFrameId: 0,
+          url: "https://frame.test/",
+          documentId: "doc",
+        } as any);
+        tabsSendMessageSpy.mockResolvedValue(undefined);
+        await initOverlayElementPorts();
+        (listPortSpy.postMessage as jest.Mock).mockClear();
+
+        await openInlineMenu(createFocusedFieldDataMock({ tabId: tab.id, frameId }));
+
+        expect(listPortSpy.postMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ command: "updateAutofillInlineMenuPosition" }),
+        );
+      });
     });
   });
 });

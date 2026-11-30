@@ -108,6 +108,8 @@ describe("AutofillInlineMenuIframeService", () => {
       it("sets up and connects the port message listener to the extension background", () => {
         jest.spyOn(globalThis, "addEventListener");
 
+        autofillInlineMenuIframeService.open();
+
         autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
         portSpy = autofillInlineMenuIframeService["port"];
 
@@ -117,12 +119,20 @@ describe("AutofillInlineMenuIframeService", () => {
       });
 
       it("skips announcing the aria alert if the aria alert element is not populated", () => {
-        jest.spyOn(globalThis, "setTimeout");
         autofillInlineMenuIframeService["ariaAlertElement"] = undefined;
+
+        autofillInlineMenuIframeService.open();
 
         autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
 
-        expect(globalThis.setTimeout).not.toHaveBeenCalled();
+        expect(autofillInlineMenuIframeService["ariaAlertTimeout"]).toBeNull();
+      });
+
+      it("does not connect to the extension background for as long as the inline menu is closed", () => {
+        autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
+
+        expect(chrome.runtime.connect).not.toHaveBeenCalled();
+        expect(autofillInlineMenuIframeService["port"]).toBeNull();
       });
 
       it("announces the aria alert if the aria alert element is populated", async () => {
@@ -131,6 +141,8 @@ describe("AutofillInlineMenuIframeService", () => {
         sendExtensionMessageSpy.mockResolvedValue(true);
         autofillInlineMenuIframeService["ariaAlertElement"] = document.createElement("div");
         autofillInlineMenuIframeService["ariaAlertTimeout"] = setTimeout(jest.fn(), 2000);
+
+        autofillInlineMenuIframeService.open();
 
         autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
 
@@ -148,6 +160,7 @@ describe("AutofillInlineMenuIframeService", () => {
   describe("event listeners", () => {
     beforeEach(() => {
       autofillInlineMenuIframeService.initMenuIframe();
+      autofillInlineMenuIframeService.open();
       autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
       Object.defineProperty(autofillInlineMenuIframeService["iframe"], "contentWindow", {
         value: {
@@ -319,7 +332,7 @@ describe("AutofillInlineMenuIframeService", () => {
           expect(updateElementStylesSpy).toHaveBeenCalledWith(
             autofillInlineMenuIframeService["iframe"],
             {
-              borderColor: "#4c525f",
+              borderColor: "rgb(63, 68, 79)",
             },
           );
         });
@@ -371,19 +384,15 @@ describe("AutofillInlineMenuIframeService", () => {
           );
         });
 
-        it("resets the fade in timeout if it is set", () => {
-          autofillInlineMenuIframeService["fadeInTimeout"] = setTimeout(jest.fn, 100);
-          const styles = { top: "100px", left: "100px" };
-          jest.spyOn(autofillInlineMenuIframeService as any, "handleFadeInInlineMenuIframe");
-
+        it("reveals the iframe as soon as it is positioned, without a transition", () => {
           sendPortMessage(portSpy, {
             command: "updateAutofillInlineMenuPosition",
-            styles,
+            styles: { top: "100px", left: "100px" },
           });
 
-          expect(
-            autofillInlineMenuIframeService["handleFadeInInlineMenuIframe"],
-          ).toHaveBeenCalled();
+          expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("1");
+          expect(autofillInlineMenuIframeService["iframe"].style.transition).toContain("none");
+          expect(autofillInlineMenuIframeService["iframe"].style.pointerEvents).toBe("auto");
         });
 
         it("closes the inline menu when iframe is outside the viewport (bottom)", () => {
@@ -625,64 +634,40 @@ describe("AutofillInlineMenuIframeService", () => {
         );
       });
 
-      it("triggers a delayed closure of the inline menu", () => {
-        jest.useFakeTimers();
-        jest.spyOn(globalThis, "clearTimeout");
-        autofillInlineMenuIframeService["delayedCloseTimeout"] = setTimeout(jest.fn, 100);
-
-        sendPortMessage(portSpy, { command: "triggerDelayedAutofillInlineMenuClosure" });
-        expect(clearTimeout).toHaveBeenCalled();
-        expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("0");
-        expect(autofillInlineMenuIframeService["iframe"].style.transition).toBe(
-          "opacity 65ms ease-out 0s",
-        );
-
-        jest.advanceTimersByTime(100);
-        expect(autofillInlineMenuIframeService["iframe"].style.transition).toBe(
-          "opacity 125ms ease-out 0s",
-        );
-        expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
-          forceCloseInlineMenu: true,
+      it("makes an iframe that was hidden transparently unable to intercept the page", () => {
+        sendPortMessage(portSpy, {
+          command: "toggleAutofillInlineMenuHidden",
+          styles: { display: "block", opacity: "0" },
         });
+
+        expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("0");
+        expect(autofillInlineMenuIframeService["iframe"].style.pointerEvents).toBe("none");
       });
 
-      it("immediately closes the inline menu without animation when showAnimations is false", () => {
-        autofillInlineMenuIframeService["showAnimations"] = false;
+      it("closes the inline menu at once when the background triggers its closure", () => {
         autofillInlineMenuIframeService["port"] = portSpy;
 
         sendPortMessage(portSpy, { command: "triggerDelayedAutofillInlineMenuClosure" });
 
         expect(portSpy.disconnect).toHaveBeenCalled();
         expect(autofillInlineMenuIframeService["port"]).toBeNull();
-        expect(autofillInlineMenuIframeService["iframe"].style.transition).toBe(
-          "opacity 125ms ease-out 0s",
-        );
         expect(sendExtensionMessageSpy).toHaveBeenCalledWith("closeAutofillInlineMenu", {
           forceCloseInlineMenu: true,
         });
       });
 
-      it("triggers a fade in of the inline menu", () => {
-        jest.useFakeTimers();
-        jest.spyOn(globalThis, "clearTimeout");
-        autofillInlineMenuIframeService["fadeInTimeout"] = setTimeout(jest.fn, 10);
-
-        sendPortMessage(portSpy, { command: "fadeInAutofillInlineMenuIframe" });
-        expect(clearTimeout).toHaveBeenCalled();
-        expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("0");
-
-        jest.advanceTimersByTime(10);
-        expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("1");
-      });
-
-      it("shows the inline menu immediately without animation when showAnimations is false", () => {
-        autofillInlineMenuIframeService["showAnimations"] = false;
+      it("reveals the inline menu immediately when asked to by the background", () => {
+        sendPortMessage(portSpy, {
+          command: "toggleAutofillInlineMenuHidden",
+          styles: { display: "block", opacity: "0" },
+        });
 
         sendPortMessage(portSpy, { command: "fadeInAutofillInlineMenuIframe" });
 
         expect(autofillInlineMenuIframeService["iframe"].style.display).toBe("block");
         expect(autofillInlineMenuIframeService["iframe"].style.opacity).toBe("1");
-        expect(autofillInlineMenuIframeService["iframe"].style.transition).toBe("none");
+        expect(autofillInlineMenuIframeService["iframe"].style.pointerEvents).toBe("auto");
+        expect(autofillInlineMenuIframeService["iframe"].style.transition).toContain("none");
       });
 
       it("triggers an aria alert when the password in regenerated", () => {
@@ -700,9 +685,561 @@ describe("AutofillInlineMenuIframeService", () => {
     });
   });
 
+  describe("placing the inline menu list", () => {
+    let listIframeService: AutofillInlineMenuIframeService;
+    let listPortSpy: chrome.runtime.Port;
+    const anchor = { top: 100, bottom: 140, left: 200, right: 560 };
+    const position = { top: "144px", left: "200px" };
+
+    const setViewportSize = (width: number, height: number) => {
+      Object.defineProperty(globalThis.window, "visualViewport", {
+        value: undefined,
+        writable: true,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis.window, "innerWidth", {
+        value: width,
+        writable: true,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis.window, "innerHeight", {
+        value: height,
+        writable: true,
+        configurable: true,
+      });
+    };
+
+    beforeEach(() => {
+      const shadow = document.createElement("div").attachShadow({ mode: "open" });
+      listIframeService = new AutofillInlineMenuIframeService(
+        shadow,
+        AutofillOverlayPort.List,
+        { width: "0px", height: "0px" },
+        "title",
+      );
+      listIframeService.initMenuIframe();
+      listIframeService.open();
+      listIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
+      listPortSpy = listIframeService["port"];
+      sendExtensionMessageSpy = jest.spyOn(listIframeService as any, "sendExtensionMessage");
+      jest.spyOn(globalThis.document, "hasFocus").mockReturnValue(true);
+      setViewportSize(1200, 800);
+    });
+
+    it("keeps the list out of sight until it has reported the size of its content", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+    });
+
+    it("keeps the list out of sight until it has been placed against the field", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+    });
+
+    it("shows the list below the field at the size of its content, lined up with its far edge", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      const { style } = listIframeService["iframe"];
+      expect(style.top).toBe("144px");
+      // 560 (right edge of the field) - 240 (content) - 2 (border)
+      expect(style.left).toBe("318px");
+      expect(style.width).toBe("240px");
+      expect(style.height).toBe("72px");
+      expect(style.opacity).toBe("1");
+      expect(style.pointerEvents).toBe("auto");
+    });
+
+    it("starts a list that is wider than the field at the leading edge of the field", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor: { ...anchor, right: 360 },
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      expect(listIframeService["iframe"].style.left).toBe("200px");
+    });
+
+    it("lines the list up with the left edge of the field on a right to left page", () => {
+      jest
+        .spyOn(globalThis, "getComputedStyle")
+        .mockReturnValue({ direction: "rtl" } as CSSStyleDeclaration);
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      expect(listIframeService["iframe"].style.left).toBe("200px");
+    });
+
+    it("falls back to the position it was given when the bounds of the field are unknown", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      expect(listIframeService["iframe"].style.left).toBe("200px");
+    });
+
+    it("exposes the bounds that the iframe takes up within the page", () => {
+      const rect = { top: 144, left: 318, width: 242, height: 74 } as DOMRect;
+      jest.spyOn(listIframeService["iframe"], "getBoundingClientRect").mockReturnValue(rect);
+
+      expect(listIframeService.getIframeRect()).toBe(rect);
+    });
+
+    it("moves the list above the field when there is no room left below it", () => {
+      setViewportSize(1200, 200);
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      // 100 (top of the field) - 4 (gap) - 72 (content) - 2 (border)
+      expect(listIframeService["iframe"].style.top).toBe("22px");
+    });
+
+    it("leaves the list below the field when it fits neither below nor above it", () => {
+      setViewportSize(1200, 200);
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "120px" },
+      });
+
+      expect(listIframeService["iframe"].style.top).toBe("144px");
+    });
+
+    it("keeps the list within the horizontal bounds of the viewport", () => {
+      setViewportSize(400, 800);
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      // 400 (viewport) - 240 (content) - 2 (border) - 4 (margin)
+      expect(listIframeService["iframe"].style.left).toBe("154px");
+    });
+
+    it("hides the list again once it has nothing left to show", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "0px" },
+      });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+      expect(sendExtensionMessageSpy).not.toHaveBeenCalledWith("closeAutofillInlineMenu", {
+        forceCloseInlineMenu: true,
+      });
+    });
+
+    it("does not reveal a list that has nothing to show when the inline menu is unhidden", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+
+      sendPortMessage(listPortSpy, {
+        command: "toggleAutofillInlineMenuHidden",
+        styles: { display: "block", opacity: "1" },
+      });
+      sendPortMessage(listPortSpy, { command: "fadeInAutofillInlineMenuIframe" });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+    });
+
+    it("takes the list out of sight when the background triggers its closure", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      sendPortMessage(listPortSpy, { command: "triggerDelayedAutofillInlineMenuClosure" });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+      expect(listIframeService["listSize"]).toEqual({ width: 0, height: 0 });
+    });
+
+    it("starts out of sight again each time the iframe is attached and loads", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      listIframeService.open();
+
+      listIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["listPosition"]).toBeNull();
+    });
+
+    it("keeps the list out of sight when the field it is placed against has no bounds", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { top: "4px", left: "0px" },
+        anchor: { top: 0, bottom: 0, left: 0, right: 0 },
+      });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+      expect(listIframeService["listPosition"]).toBeNull();
+    });
+
+    it("takes a list that is showing out of sight when its field loses its bounds", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+      expect(listIframeService["iframe"].style.opacity).toBe("1");
+
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { top: "4px", left: "0px" },
+        anchor: { top: 0, bottom: 0, left: 0, right: 0 },
+      });
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.pointerEvents).toBe("none");
+    });
+
+    it("forgets the size of the list once its port disconnects", () => {
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: position,
+        anchor,
+      });
+      sendPortMessage(listPortSpy, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { width: "240px", height: "72px" },
+      });
+
+      triggerPortOnDisconnectEvent(listPortSpy);
+
+      expect(listIframeService["iframe"].style.opacity).toBe("0");
+      expect(listIframeService["iframe"].style.height).toBe("0px");
+      expect(listIframeService["listSize"]).toEqual({ width: 0, height: 0 });
+    });
+  });
+
+  describe("staying in the page between the times the inline menu is shown", () => {
+    let iframeWindow: { postMessage: jest.Mock };
+
+    // Stands in for the iframe having loaded within a page, which gives it a window.
+    const loadIframe = (service: AutofillInlineMenuIframeService) => {
+      iframeWindow = { postMessage: jest.fn() };
+      Object.defineProperty(service["iframe"], "contentWindow", {
+        value: iframeWindow,
+        writable: true,
+        configurable: true,
+      });
+      service["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(globalThis.document, "hasFocus").mockReturnValue(true);
+      autofillInlineMenuIframeService.initMenuIframe();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("tells the container which page to load ahead of the inline menu opening", () => {
+      expect(autofillInlineMenuIframeService["iframe"].getAttribute("src")).toMatch(
+        /overlay\/menu\.html#button$/,
+      );
+    });
+
+    it("takes up no room and cannot be interacted with before it is first placed", () => {
+      const { style } = autofillInlineMenuIframeService["iframe"];
+
+      expect(style.width).toBe("0px");
+      expect(style.height).toBe("0px");
+      expect(style.visibility).toBe("hidden");
+      expect(style.opacity).toBe("0");
+      expect(style.pointerEvents).toBe("none");
+    });
+
+    it("connects right away when it is opened after its iframe has loaded", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
+
+      autofillInlineMenuIframeService.open();
+
+      expect(chrome.runtime.connect).toHaveBeenCalledWith({ name: AutofillOverlayPort.Button });
+      expect(autofillInlineMenuIframeService.getIsOpen()).toBe(true);
+    });
+
+    it("connects once its iframe has loaded when it is opened ahead of that", () => {
+      autofillInlineMenuIframeService.open();
+      expect(chrome.runtime.connect).not.toHaveBeenCalled();
+
+      loadIframe(autofillInlineMenuIframeService);
+
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not connect a second time when it is opened while already open", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+
+      autofillInlineMenuIframeService.open();
+
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(1);
+    });
+
+    it("connects anew when the page attaches the iframe elsewhere and it loads again", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const firstPort = autofillInlineMenuIframeService["port"];
+
+      loadIframe(autofillInlineMenuIframeService);
+
+      expect(firstPort.disconnect).toHaveBeenCalled();
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(2);
+      expect(autofillInlineMenuIframeService["port"]).not.toBe(firstPort);
+    });
+
+    it("hides the iframe, resets its page and disconnects when it is closed", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const port = autofillInlineMenuIframeService["port"];
+      sendPortMessage(port, { command: "initAutofillInlineMenuButton", portKey: "portKey" });
+      sendPortMessage(port, {
+        command: "updateAutofillInlineMenuPosition",
+        styles: { top: "10px", left: "20px", width: "20px", height: "20px" },
+      });
+      expect(autofillInlineMenuIframeService["iframe"].style.visibility).toBe("visible");
+
+      autofillInlineMenuIframeService.close();
+
+      expect(iframeWindow.postMessage).toHaveBeenLastCalledWith(
+        { portKey: "portKey", command: "resetAutofillInlineMenuPage" },
+        autofillInlineMenuIframeService["extensionOrigin"],
+      );
+      expect(port.disconnect).toHaveBeenCalled();
+      expect(autofillInlineMenuIframeService["port"]).toBeNull();
+      expect(autofillInlineMenuIframeService.getIsOpen()).toBe(false);
+      const { style } = autofillInlineMenuIframeService["iframe"];
+      expect(style.visibility).toBe("hidden");
+      expect(style.opacity).toBe("0");
+      expect(style.height).toBe("0px");
+      expect(style.pointerEvents).toBe("none");
+      expect(autofillInlineMenuIframeService["iframe"].isConnected).toBe(
+        autofillInlineMenuIframeService["shadow"].isConnected,
+      );
+    });
+
+    it("opens again after having been closed, without loading its iframe anew", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const iframe = autofillInlineMenuIframeService["iframe"];
+      autofillInlineMenuIframeService.close();
+
+      autofillInlineMenuIframeService.open();
+
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(2);
+      expect(autofillInlineMenuIframeService["iframe"]).toBe(iframe);
+    });
+
+    it("closes when the extension background lets go of the connection", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const port = autofillInlineMenuIframeService["port"];
+      sendPortMessage(port, { command: "initAutofillInlineMenuButton", portKey: "portKey" });
+
+      triggerPortOnDisconnectEvent(port);
+
+      expect(autofillInlineMenuIframeService.getIsOpen()).toBe(false);
+      expect(autofillInlineMenuIframeService["port"]).toBeNull();
+      expect(iframeWindow.postMessage).toHaveBeenLastCalledWith(
+        { portKey: "portKey", command: "resetAutofillInlineMenuPage" },
+        autofillInlineMenuIframeService["extensionOrigin"],
+      );
+    });
+
+    it("is not taken down by the disconnect of a connection that it already replaced", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const firstPort = autofillInlineMenuIframeService["port"];
+      autofillInlineMenuIframeService.close();
+      autofillInlineMenuIframeService.open();
+
+      autofillInlineMenuIframeService["handlePortDisconnect"](firstPort);
+
+      expect(autofillInlineMenuIframeService.getIsOpen()).toBe(true);
+      expect(autofillInlineMenuIframeService["port"]).not.toBeNull();
+    });
+
+    it("loads its iframe anew when the page within it fails to report in", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const staleIframe = autofillInlineMenuIframeService["iframe"];
+      const stalePort = autofillInlineMenuIframeService["port"];
+
+      jest.advanceTimersByTime(1200);
+
+      const iframe = autofillInlineMenuIframeService["iframe"];
+      expect(iframe).not.toBe(staleIframe);
+      expect(staleIframe.isConnected).toBe(false);
+      expect(iframe.parentNode).toBe(autofillInlineMenuIframeService["shadow"]);
+      expect(iframe.style.visibility).toBe("hidden");
+      expect(stalePort.disconnect).toHaveBeenCalled();
+      expect(autofillInlineMenuIframeService.getIsOpen()).toBe(true);
+
+      loadIframe(autofillInlineMenuIframeService);
+
+      expect(chrome.runtime.connect).toHaveBeenCalledTimes(2);
+    });
+
+    it("loads its iframe anew when it is opened and the iframe never finishes loading", () => {
+      autofillInlineMenuIframeService.open();
+      const staleIframe = autofillInlineMenuIframeService["iframe"];
+
+      jest.advanceTimersByTime(1200);
+
+      expect(autofillInlineMenuIframeService["iframe"]).not.toBe(staleIframe);
+    });
+
+    it("leaves its iframe alone once the page within it has reported in", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const iframe = autofillInlineMenuIframeService["iframe"];
+      const port = autofillInlineMenuIframeService["port"];
+
+      sendPortMessage(port, { command: "autofillInlineMenuPageReady" });
+      jest.advanceTimersByTime(5000);
+
+      expect(autofillInlineMenuIframeService["iframe"]).toBe(iframe);
+      expect(iframeWindow.postMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ command: "autofillInlineMenuPageReady" }),
+        expect.anything(),
+      );
+    });
+
+    it("gives up on loading its iframe anew after having done so once", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      jest.advanceTimersByTime(1200);
+      loadIframe(autofillInlineMenuIframeService);
+      const iframe = autofillInlineMenuIframeService["iframe"];
+
+      jest.advanceTimersByTime(5000);
+
+      expect(autofillInlineMenuIframeService["iframe"]).toBe(iframe);
+    });
+
+    it("does not load its iframe anew once it has been closed", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      autofillInlineMenuIframeService.open();
+      const iframe = autofillInlineMenuIframeService["iframe"];
+      autofillInlineMenuIframeService.close();
+
+      jest.advanceTimersByTime(5000);
+
+      expect(autofillInlineMenuIframeService["iframe"]).toBe(iframe);
+    });
+
+    it("only takes a connection for stale once the background has had time to learn of it", () => {
+      loadIframe(autofillInlineMenuIframeService);
+      expect(autofillInlineMenuIframeService.hasStaleConnection()).toBe(false);
+
+      autofillInlineMenuIframeService.open();
+      expect(autofillInlineMenuIframeService.hasStaleConnection()).toBe(false);
+
+      jest.advanceTimersByTime(501);
+      expect(autofillInlineMenuIframeService.hasStaleConnection()).toBe(true);
+    });
+  });
+
   describe("mutation observer", () => {
     beforeEach(() => {
       autofillInlineMenuIframeService.initMenuIframe();
+      autofillInlineMenuIframeService.open();
       autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
       portSpy = autofillInlineMenuIframeService["port"];
     });
@@ -726,10 +1263,22 @@ describe("AutofillInlineMenuIframeService", () => {
     it("reverts any styles changes made directly to the iframe", async () => {
       jest.useFakeTimers();
 
-      autofillInlineMenuIframeService["iframe"].style.visibility = "hidden";
+      autofillInlineMenuIframeService["iframe"].style.position = "absolute";
       await flushPromises();
 
-      expect(autofillInlineMenuIframeService["iframe"].style.visibility).toBe("visible");
+      expect(autofillInlineMenuIframeService["iframe"].style.position).toBe("fixed");
+    });
+
+    it("keeps reverting changes to the iframe once the inline menu has been closed", async () => {
+      jest.useFakeTimers();
+      autofillInlineMenuIframeService.close();
+
+      autofillInlineMenuIframeService["iframe"].style.visibility = "visible";
+      autofillInlineMenuIframeService["iframe"].style.height = "500px";
+      await flushPromises();
+
+      expect(autofillInlineMenuIframeService["iframe"].style.visibility).toBe("hidden");
+      expect(autofillInlineMenuIframeService["iframe"].style.height).toBe("0px");
     });
 
     it("force closes the autofill inline menu if more than 9 foreign mutations are triggered", async () => {
@@ -782,6 +1331,7 @@ describe("AutofillInlineMenuIframeService", () => {
   describe("destroy", () => {
     beforeEach(() => {
       autofillInlineMenuIframeService.initMenuIframe();
+      autofillInlineMenuIframeService.open();
       autofillInlineMenuIframeService["iframe"].dispatchEvent(new Event(EVENTS.LOAD));
       portSpy = autofillInlineMenuIframeService["port"];
     });
@@ -796,7 +1346,7 @@ describe("AutofillInlineMenuIframeService", () => {
 
       expect(removeEventListenerSpy).toHaveBeenCalledWith(
         EVENTS.LOAD,
-        autofillInlineMenuIframeService["setupPortMessageListener"],
+        autofillInlineMenuIframeService["handleIframeLoad"],
       );
     });
 
@@ -807,28 +1357,6 @@ describe("AutofillInlineMenuIframeService", () => {
       autofillInlineMenuIframeService.destroy();
 
       expect(autofillInlineMenuIframeService.clearAriaAlert).toHaveBeenCalled();
-    });
-
-    it("clears the fade in timeout", () => {
-      jest.useFakeTimers();
-      jest.spyOn(globalThis, "clearTimeout");
-      autofillInlineMenuIframeService["fadeInTimeout"] = setTimeout(jest.fn(), 1000);
-
-      autofillInlineMenuIframeService.destroy();
-
-      expect(globalThis.clearTimeout).toHaveBeenCalled();
-      expect(autofillInlineMenuIframeService["fadeInTimeout"]).toBeNull();
-    });
-
-    it("clears the delayed close timeout", () => {
-      jest.useFakeTimers();
-      jest.spyOn(globalThis, "clearTimeout");
-      autofillInlineMenuIframeService["delayedCloseTimeout"] = setTimeout(jest.fn(), 1000);
-
-      autofillInlineMenuIframeService.destroy();
-
-      expect(globalThis.clearTimeout).toHaveBeenCalled();
-      expect(autofillInlineMenuIframeService["delayedCloseTimeout"]).toBeNull();
     });
 
     it("clears the mutation observer iterations reset timeout", () => {

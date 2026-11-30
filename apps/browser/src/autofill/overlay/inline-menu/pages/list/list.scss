@@ -1,622 +1,440 @@
-@import "../../../../../../../../libs/components/src/theme.css";
-@import "../../../../shared/styles/webfonts";
-@import "../../../../shared/styles/variables";
-@import "../../../../../../../../libs/angular/src/scss/icons";
+// The list is sized on the page to whatever its content takes up, so everything in here is
+// kept deliberately small. System fonts and inline icons are used so that nothing has to be
+// fetched before the list can be shown.
+
+$row-height: 28px;
+$visible-rows: 5.5;
 
 * {
   box-sizing: border-box;
 }
+
 html,
-body {
-  overflow: hidden;
-  pointer-events: none;
-  font-family: var(--font-sans) !important;
-}
-
-html {
-  font-size: 10px;
-}
-
 body {
   width: 100%;
   padding: 0;
   margin: 0;
-  font-family: $font-family-sans-serif;
-  font-weight: 400;
-
-  @include themify($themes) {
-    color: themed("textColor");
-    background-color: themed("backgroundColor");
-  }
-}
-
-body * {
-  pointer-events: auto;
-}
-
-.inline-menu-list-message {
-  font-size: 1.4rem;
-  line-height: 1.5;
-  width: 100%;
-  padding: 0.8rem;
-
-  @include themify($themes) {
-    color: themed("textColor");
-  }
-
-  &.no-items,
-  &.save-login {
-    font-size: 1.6rem;
-    &:has(:focus-visible) {
-      outline-width: 0.2rem;
-      outline-style: solid;
-
-      @include themify($themes) {
-        outline-color: themed("focusOutlineColor");
-      }
-    }
-  }
-}
-
-.inline-menu-list-button-container {
-  width: 100%;
-  padding: 0.2rem;
-  transition: background-color 0.2s ease-in-out;
-  border-top-width: 0.1rem;
-  border-top-style: solid;
-
-  @include themify($themes) {
-    background: themed("backgroundColor");
-    border-top-color: themed("borderColor");
-  }
-
-  &:hover {
-    @include themify($themes) {
-      background: themed("backgroundOffsetColor");
-    }
-  }
-}
-
-.inline-menu-list-button {
-  display: flex;
-  align-content: center;
-  justify-content: flex-start;
-  width: 100%;
-  font-family: $font-family-sans-serif;
-  font-size: 1.6rem;
-  font-weight: 500;
-  text-align: left;
+  overflow: hidden;
   background: transparent;
-  border: none;
-  padding: 0.7rem;
-  margin: 0;
-  cursor: pointer;
-  border-radius: 0.4rem;
-
-  @include themify($themes) {
-    color: themed("primaryColor");
-  }
-
-  &:focus:focus-visible {
-    outline-width: 0.2rem;
-    outline-style: solid;
-
-    @include themify($themes) {
-      outline-color: themed("focusOutlineColor");
-    }
-  }
-
-  svg {
-    position: relative;
-    margin-left: 0.4rem;
-    margin-right: 0.8rem;
-
-    path {
-      @include themify($themes) {
-        fill: themed("primaryColor") !important;
-      }
-    }
-  }
 }
 
-.unlock-button {
-  svg {
-    top: 0.2rem;
-    width: 1.6rem;
-    height: 1.7rem;
-  }
+html.theme_light body {
+  background: #ffffff;
 }
 
-.add-new-item-button {
-  svg {
-    top: 0.25rem;
-    width: 1.7rem;
-    height: 1.7rem;
+html.theme_dark body {
+  background: #1f242e;
+}
+
+.inline-menu-list-container {
+  --menu-background: #ffffff;
+  --menu-text: #1b2029;
+  --menu-text-muted: #5a6170;
+  --menu-hover: #f0f2f5;
+  --menu-active: #dde7fa;
+  --menu-accent: #175ddc;
+  --menu-separator: #e3e6eb;
+  --menu-scrollbar: #b4bac5;
+  --menu-danger: #c83522;
+
+  // Taken out of the flow so that its width follows its content instead of the frame.
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 160px;
+  // Narrowed down further to the width of the focused field, where that is known.
+  max-width: 300px;
+  padding: 3px;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
+    sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--menu-text);
+  background: var(--menu-background);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+
+  // An empty list takes up no room at all, which is what keeps it out of sight.
+  &:empty {
+    display: none;
+  }
+
+  &.theme_dark {
+    --menu-background: #1f242e;
+    --menu-text: #e6e9ef;
+    --menu-text-muted: #a3a9b7;
+    --menu-hover: #2a303c;
+    --menu-active: #2b3d63;
+    --menu-accent: #7aa5f5;
+    --menu-separator: #343a47;
+    --menu-scrollbar: #5b6373;
+    --menu-danger: #ff8d85;
   }
 }
 
 .inline-menu-list-actions {
+  max-height: $row-height * $visible-rows;
   padding: 0;
   margin: 0;
-  max-height: 18rem;
-  -ms-overflow-style: none;
-  scrollbar-width: thin;
-
-  &--scrollbar {
-    overflow-y: scroll;
-  }
-
-  @include themify($themes) {
-    scrollbar-color: themed("inputBorderColor") darken(themed("backgroundColor"), 1%);
-    border-right-color: themed("borderColor");
-  }
-}
-
-.inline-menu-list-actions::-webkit-scrollbar {
-  width: 0.5rem;
-  background-color: transparent;
-}
-
-.inline-menu-list-actions::-webkit-scrollbar-button {
-  display: none;
-}
-
-.inline-menu-list-actions::-webkit-scrollbar-track {
-  background-color: transparent;
-  border: none;
-  -webkit-box-shadow: none;
-  box-shadow: none;
-  border-radius: 1rem;
-}
-
-.inline-menu-list-actions::-webkit-scrollbar-track-piece {
-  background-color: transparent;
-  border: none;
-  -webkit-box-shadow: none;
-  box-shadow: none;
-}
-
-.inline-menu-list-actions::-webkit-scrollbar-thumb {
-  border-radius: 1rem;
-
-  @include themify($themes) {
-    background-color: themed("borderColor");
-  }
-}
-
-.inline-menu-list-heading {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  font-family: $font-family-sans-serif;
-  font-weight: 500;
-  font-size: 1rem;
-  line-height: 1.3;
-  letter-spacing: 0.025rem;
-  width: 100%;
-  padding: 0.6rem 0.8rem;
-  will-change: transform;
-  border-bottom: 0.1rem solid;
-
-  @include themify($themes) {
-    color: themed("textColor");
-    background-color: themed("backgroundColor");
-    border-bottom-color: themed("backgroundColor");
-  }
-
-  &--bordered {
-    transition: border-bottom-color 0.15s ease;
-
-    @include themify($themes) {
-      border-bottom-color: themed("borderColor");
-    }
-  }
-}
-
-.inline-menu-list-container--with-new-item-button {
-  .inline-menu-list-actions {
-    max-height: 13.8rem;
-  }
-}
-
-.inline-menu-list-actions-item {
-  transition: background-color 0.2s ease-in-out;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
-  padding: 0.2rem;
+  scrollbar-width: thin;
+  // Kept visible, since it is what tells that there are more logins than the ones in view.
+  scrollbar-color: var(--menu-scrollbar) transparent;
+}
 
-  &:not(:last-child) {
-    border-bottom-width: 0.1rem;
-    border-bottom-style: solid;
+.inline-menu-list-actions--scrollable {
+  overflow-y: scroll;
+}
 
-    @include themify($themes) {
-      border-bottom-color: themed("borderColor");
-    }
+.inline-menu-list-row {
+  display: flex;
+  align-items: center;
+  min-height: $row-height;
+  border-radius: 5px;
+
+  &:hover {
+    background: var(--menu-hover);
+  }
+
+  &.active,
+  &:has(:focus-visible) {
+    background: var(--menu-active);
+  }
+}
+
+.inline-menu-list-action {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 7px;
+  align-items: center;
+  min-width: 0;
+  height: $row-height;
+  padding: 0 7px;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  outline: none;
+  appearance: none;
+}
+
+.item-icon {
+  display: flex;
+  flex: 0 0 16px;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--menu-text-muted);
+
+  svg,
+  img {
+    display: block;
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+  }
+}
+
+svg path,
+svg circle {
+  fill: currentColor;
+}
+
+.cipher-details {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.cipher-name,
+.cipher-subtitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cipher-name {
+  flex: 0 1 auto;
+}
+
+.cipher-subtitle {
+  // Gives way long before the text that identifies the account does.
+  flex: 0 100 auto;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--menu-text-muted);
+}
+
+// Stands in for the password on a field that takes one. It keeps its room when the row
+// runs out of it, since it is what tells the field apart from one that takes the username.
+.cipher-password {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--menu-text-muted);
+  letter-spacing: 1px;
+}
+
+mark {
+  font-weight: 600;
+  color: var(--menu-accent);
+  background: none;
+}
+
+.cipher-badge {
+  display: flex;
+  flex: 0 0 14px;
+  color: var(--menu-text-muted);
+
+  svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+.totp-code {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.totp-countdown {
+  flex: 0 0 auto;
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  color: var(--menu-text-muted);
+  text-align: center;
+  background: var(--menu-hover);
+  border-radius: 9px;
+
+  &--expiring {
+    color: var(--menu-danger);
+  }
+}
+
+// Laid over the end of the row rather than given room of its own, which keeps the list
+// as narrow as its text. It takes on the background of the row to cover what is beneath.
+.inline-menu-list-actions-item {
+  position: relative;
+}
+
+.view-cipher-button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  color: var(--menu-text-muted);
+  pointer-events: none;
+  cursor: pointer;
+  background: var(--menu-hover);
+  border: 0;
+  border-radius: 5px;
+  outline: none;
+  box-shadow: -8px 0 6px -2px var(--menu-hover);
+  opacity: 0;
+  appearance: none;
+
+  svg {
+    width: 14px;
+    height: 14px;
   }
 
   &:hover {
-    @include themify($themes) {
-      background: themed("backgroundOffsetColor");
-    }
+    color: var(--menu-text);
   }
 
-  .cipher-container {
-    display: flex;
-    align-content: flex-start;
-    align-items: center;
-    justify-content: flex-start;
-    padding: 0.7rem 0.3rem 0.7rem 0.7rem;
-    border-radius: 0.4rem;
-
-    &:has(:focus-visible):not(.remove-outline) {
-      outline-width: 0.2rem;
-      outline-style: solid;
-
-      @include themify($themes) {
-        outline-color: themed("focusOutlineColor");
-      }
-    }
-  }
-
-  .fill-cipher-button,
-  .view-cipher-button {
-    padding: 0;
-    margin: 0;
-    line-height: 0;
-    background-color: transparent;
-    border: none;
-    cursor: pointer;
-  }
-
-  .fill-cipher-button {
-    display: flex;
-    align-items: center;
-    align-content: center;
-    justify-content: flex-start;
-    width: calc(100% - 4rem);
-    outline: none;
-  }
-
-  .view-cipher-button {
-    flex-shrink: 0;
-    width: 4rem;
-    height: 4rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 0.4rem;
-
-    &:focus:focus-visible {
-      outline-width: 0.2rem;
-      outline-style: solid;
-
-      @include themify($themes) {
-        outline-color: themed("focusOutlineColor");
-      }
-    }
-
-    svg {
-      path {
-        @include themify($themes) {
-          fill: themed("primaryColor") !important;
-        }
-      }
-    }
-  }
-
-  .cipher-icon {
-    display: flex;
-    align-content: center;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 3.2rem;
-    height: 3.2rem;
-    margin: 0 1rem 0 0;
-    line-height: 0;
-    background-size: 2.6rem;
-    background-position: center;
-    background-repeat: no-repeat;
-
-    @include themify($themes) {
-      color: themed("buttonPrimaryColor");
-    }
-
-    svg {
-      width: 100%;
-      height: auto;
-      flex-shrink: 0;
-
-      path {
-        @include themify($themes) {
-          fill: themed("primaryColor") !important;
-        }
-      }
-    }
-
-    &.bwi {
-      font-size: 2.6rem;
-
-      &:not(.cipher-icon) {
-        @include themify($themes) {
-          color: themed("primaryColor");
-        }
-
-        svg {
-          path {
-            @include themify($themes) {
-              fill: themed("primaryColor") !important;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  .cipher-details {
-    display: block;
-    width: 100%;
-    text-overflow: ellipsis;
-    overflow: hidden;
-    text-align: left;
-  }
-
-  .totp-sec-span {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    @include themify($themes) {
-      color: themed("textColor");
-    }
-  }
-
-  .totp-sec-span-danger {
-    @include themify($themes) {
-      color: themed("passwordSpecialColor");
-    }
-  }
-  .circle-color {
-    @include themify($themes) {
-      stroke: themed("primaryColor");
-    }
-  }
-  .circle-danger-color {
-    @include themify($themes) {
-      stroke: themed("passwordSpecialColor");
-    }
-  }
-
-  .cipher-name,
-  .cipher-subtitle {
-    display: block;
-    width: 100%;
-    line-height: 1.5;
-    font-family: $font-family-sans-serif;
-    font-weight: 400;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    overflow: hidden;
-    cursor: pointer;
-  }
-
-  .cipher-name {
-    font-size: 1.6rem;
-
-    @include themify($themes) {
-      color: themed("textColor");
-    }
-  }
-
-  .cipher-subtitle {
-    font-size: 1.4rem;
-
-    @include themify($themes) {
-      color: themed("mutedTextColor");
-    }
-
-    &.masked-totp {
-      font-size: 0.875rem;
-      letter-spacing: 0.2rem;
-    }
-
-    &--passkey {
-      display: flex;
-      align-content: center;
-      align-items: center;
-      justify-content: flex-start;
-
-      svg {
-        width: 1.5rem;
-        height: 1.5rem;
-        margin-right: 0.2rem;
-
-        @include themify($themes) {
-          fill: themed("mutedTextColor") !important;
-        }
-
-        path {
-          @include themify($themes) {
-            fill: themed("mutedTextColor") !important;
-          }
-        }
-      }
-    }
+  &:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--menu-accent);
   }
 }
 
-@keyframes bwi-spin {
-  0% {
-    transform: rotate(0deg);
+.inline-menu-list-row:hover .view-cipher-button,
+.inline-menu-list-row.active .view-cipher-button,
+.inline-menu-list-row:has(:focus-visible) .view-cipher-button {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.inline-menu-list-row.active .view-cipher-button,
+.inline-menu-list-row:has(:focus-visible) .view-cipher-button {
+  background: var(--menu-active);
+  box-shadow: -8px 0 6px -2px var(--menu-active);
+}
+
+// The countdown of a verification code stays readable next to the button.
+.inline-menu-list-actions-item:has(.totp-countdown) .fill-cipher-button {
+  padding-right: 32px;
+}
+
+.inline-menu-list-heading {
+  padding: 5px 7px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--menu-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.action-button {
+  font-weight: 500;
+  color: var(--menu-accent);
+
+  .item-icon {
+    color: var(--menu-accent);
   }
-  100% {
-    transform: rotate(359deg);
+}
+
+.action-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// Sits below the ciphers, set apart by a hairline.
+.inline-menu-list-actions + .new-item-row {
+  position: relative;
+  margin-top: 5px;
+
+  &::before {
+    position: absolute;
+    top: -3px;
+    right: 4px;
+    left: 4px;
+    height: 1px;
+    content: "";
+    background: var(--menu-separator);
+  }
+}
+
+.inline-menu-list-message {
+  padding: 6px 7px;
+  color: var(--menu-text-muted);
+}
+
+.password-generator-row {
+  gap: 2px;
+  align-items: stretch;
+
+  &:hover {
+    background: transparent;
+  }
+}
+
+.fill-generated-password-button {
+  height: auto;
+  min-height: $row-height;
+  padding: 5px 7px;
+
+  &:hover,
+  &.active,
+  &:focus-visible {
+    background: var(--menu-hover);
+  }
+
+  &.active,
+  &:focus-visible {
+    background: var(--menu-active);
+  }
+}
+
+.password-generator-content {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.password-generator-heading {
+  font-size: 11px;
+  color: var(--menu-text-muted);
+}
+
+.colorized-password {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 1.3;
+  word-break: break-all;
+
+  .password-number {
+    color: var(--menu-accent);
+  }
+
+  .password-special {
+    color: var(--menu-danger);
+  }
+}
+
+.refresh-generated-password-button {
+  flex: 0 0 $row-height;
+  justify-content: center;
+  width: $row-height;
+  height: auto;
+  min-height: $row-height;
+  padding: 0;
+  color: var(--menu-text-muted);
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  &:hover {
+    color: var(--menu-text);
+    background: var(--menu-hover);
+  }
+
+  &.active,
+  &:focus-visible {
+    color: var(--menu-text);
+    background: var(--menu-active);
   }
 }
 
 .passkey-authenticating-loader {
   display: flex;
-  align-content: center;
+  gap: 8px;
   align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: 1rem 0.8rem;
-  font-size: 1.4rem;
-  font-weight: 400;
-
-  @include themify($themes) {
-    color: themed("passkeysAuthenticating");
-  }
+  min-height: $row-height;
+  padding: 0 7px;
+  color: var(--menu-text-muted);
 
   svg {
-    animation: bwi-spin 2s infinite linear;
-    margin-left: 1rem;
-
-    path {
-      @include themify($themes) {
-        fill: themed("passkeysAuthenticating") !important;
-      }
-    }
+    width: 16px;
+    height: 16px;
+    animation: inline-menu-spin 1s linear infinite;
   }
 }
 
-// Password generator styles
-.password-generator-container {
-  padding: 0.2rem;
-}
-
-.password-generator-actions {
-  display: flex;
-  align-content: flex-start;
-  align-items: center;
-  justify-content: flex-start;
-  padding: 0.8rem 0.4rem 1.1rem 0.65rem;
-  border-radius: 0.4rem;
-  transition: background-color 0.2s ease-in-out;
-
-  &:hover {
-    @include themify($themes) {
-      background: themed("backgroundOffsetColor");
-    }
-  }
-
-  &:has(:focus-visible):not(.remove-outline) {
-    outline-width: 0.2rem;
-    outline-style: solid;
-
-    @include themify($themes) {
-      outline-color: themed("focusOutlineColor");
-    }
-  }
-
-  .inline-menu-list-action {
-    padding: 0;
-    margin: 0;
-    border: none;
-    background-color: transparent;
-    cursor: pointer;
-
-    @include themify($themes) {
-      color: themed("textColor");
-    }
-
-    svg {
-      path {
-        @include themify($themes) {
-          fill: themed("primaryColor") !important;
-        }
-      }
-    }
-  }
-
-  .fill-generated-password-button {
-    display: flex;
-    align-items: center;
-    align-content: center;
-    justify-content: flex-start;
-    width: calc(100% - 4rem);
-    outline: none;
-    padding-right: 0.2rem;
-
-    svg {
-      flex-shrink: 0;
-      width: 3.2rem;
-      margin-top: 0.2rem;
-      margin-right: 0.65rem;
-    }
-  }
-
-  .refresh-generated-password-button {
-    flex-shrink: 0;
-    width: 4rem;
-    height: 4rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 0.4rem;
-
-    &:focus:focus-visible {
-      outline-width: 0.2rem;
-      outline-style: solid;
-
-      @include themify($themes) {
-        outline-color: themed("focusOutlineColor");
-      }
-    }
-
-    svg {
-      margin-top: 0.2rem;
-
-      path {
-        @include themify($themes) {
-          fill: themed("primaryColor") !important;
-        }
-      }
-    }
-  }
-
-  .password-generator-content {
-    text-align: left;
-  }
-
-  .password-generator-heading {
-    font-size: 1.4rem;
-    line-height: 1.6;
-    margin-bottom: 0.1rem;
-    font-family: $font-family-sans-serif;
-  }
-
-  .colorized-password {
-    font-size: 1.2rem;
-    line-height: 1.3;
-    font-family: $font-family-source-code-pro;
-    letter-spacing: 0.05rem;
-    font-weight: 400;
-    display: flex;
-    align-content: center;
-    align-items: center;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-    width: 100%;
-
-    .password-special {
-      @include themify($themes) {
-        color: themed("passwordSpecialColor") !important;
-      }
-    }
-
-    .password-number {
-      @include themify($themes) {
-        color: themed("passwordNumberColor") !important;
-      }
-    }
-  }
-}
-
-.no-animations {
-  /* Exclude SVG animations; designed handling required */
-  .inline-menu-list-button-container,
-  .inline-menu-list-heading--bordered,
-  .inline-menu-list-actions-item {
-    transition: none !important;
+@keyframes inline-menu-spin {
+  to {
+    transform: rotate(360deg);
   }
 }

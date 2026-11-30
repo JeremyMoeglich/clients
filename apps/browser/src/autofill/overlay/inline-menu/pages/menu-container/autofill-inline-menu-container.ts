@@ -1,6 +1,5 @@
 import { EVENTS } from "@bitwarden/common/autofill/constants";
 
-import { BrowserApi } from "../../../../../platform/browser/browser-api";
 import { generateRandomChars, setElementStyles } from "../../../../utils";
 import {
   InitAutofillInlineMenuElementMessage,
@@ -16,6 +15,7 @@ const ALLOWED_BG_COMMANDS = new Set<string>([
   "addNewVaultItem",
   "autofillInlineMenuBlurred",
   "autofillInlineMenuButtonClicked",
+  "autofillInlineMenuPageReady",
   "checkAutofillInlineMenuButtonFocused",
   "checkInlineMenuButtonFocused",
   "fillAutofillInlineMenuCipher",
@@ -26,6 +26,7 @@ const ALLOWED_BG_COMMANDS = new Set<string>([
   "triggerDelayedAutofillInlineMenuClosure",
   "updateAutofillInlineMenuColorScheme",
   "updateAutofillInlineMenuListHeight",
+  "updateAutofillInlineMenuListState",
   "unlockVault",
   "viewSelectedCipher",
 ]);
@@ -35,10 +36,11 @@ export class AutofillInlineMenuContainer {
   private port: chrome.runtime.Port | null = null;
   /** Non-null asserted. */
   private portName!: string;
-  /** Non-null asserted. */
-  private inlineMenuPageIframe!: HTMLIFrameElement;
+  private inlineMenuPageIframe: HTMLIFrameElement | null = null;
+  private inlineMenuPageIframeLoaded = false;
+  /** The initialization that is held back until the inline menu page has loaded. */
+  private pendingInitMessage: InitAutofillInlineMenuElementMessage | null = null;
   private token: string;
-  private isInitialized: boolean = false;
   private readonly extensionOrigin: string;
   private readonly iframeStyles: Partial<CSSStyleDeclaration> = {
     all: "initial",
@@ -72,23 +74,75 @@ export class AutofillInlineMenuContainer {
     initAutofillInlineMenuList: (message: InitAutofillInlineMenuElementMessage) =>
       this.handleInitInlineMenuIframe(message),
   };
+  /** The inline menu pages that can be loaded ahead of the inline menu being opened. */
+  private readonly preloadableInlineMenuPages: Record<string, string> = {
+    "#button": "overlay/menu-button.html",
+    "#list": "overlay/menu-list.html",
+  };
 
   constructor() {
     this.token = generateRandomChars(32);
-    this.extensionOrigin = BrowserApi.getRuntimeURL("")?.slice(0, -1);
+    // Read from the runtime directly. The browser API wrapper brings most of the platform
+    // along with it, and this page has to load every time the inline menu opens.
+    this.extensionOrigin = chrome.runtime.getURL("")?.slice(0, -1);
     globalThis.addEventListener("message", this.handleWindowMessage);
+    this.preloadInlineMenuPage();
   }
 
   /**
-   * Handles initialization of the iframe used to display the inline menu.
+   * Loads the inline menu page ahead of it being asked for. Loading the page is by far the
+   * slowest part of opening the inline menu, so it is done as soon as this container exists
+   * rather than when a field is focused. The page shows nothing until it is initialized.
+   */
+  private preloadInlineMenuPage() {
+    const inlineMenuPage = this.preloadableInlineMenuPages[globalThis.location?.hash];
+    if (inlineMenuPage) {
+      this.createInlineMenuPageIframe(chrome.runtime.getURL(inlineMenuPage));
+    }
+  }
+
+  /**
+   * Creates the iframe that presents the inline menu page.
+   *
+   * @param iframeUrl - The url of the inline menu page.
+   */
+  private createInlineMenuPageIframe(iframeUrl: string) {
+    this.defaultIframeAttributes.src = iframeUrl;
+    this.inlineMenuPageIframeLoaded = false;
+
+    const inlineMenuPageIframe = globalThis.document.createElement("iframe");
+    this.setElementStyles(inlineMenuPageIframe, this.iframeStyles, true);
+    for (const [attribute, value] of Object.entries(this.defaultIframeAttributes)) {
+      inlineMenuPageIframe.setAttribute(attribute, value);
+    }
+    inlineMenuPageIframe.addEventListener(EVENTS.LOAD, this.handleInlineMenuPageIframeLoad);
+
+    this.inlineMenuPageIframe = inlineMenuPageIframe;
+    globalThis.document.body.appendChild(inlineMenuPageIframe);
+
+    return inlineMenuPageIframe;
+  }
+
+  /**
+   * Initializes the inline menu page once it has loaded, if that was asked for by then.
+   */
+  private handleInlineMenuPageIframeLoad = () => {
+    this.inlineMenuPageIframeLoaded = true;
+    if (this.pendingInitMessage) {
+      const message = this.pendingInitMessage;
+      this.pendingInitMessage = null;
+      this.setupPortMessageListener(message);
+    }
+  };
+
+  /**
+   * Handles initialization of the iframe used to display the inline menu. The container
+   * stays around between the times that the inline menu is shown, so this is called each
+   * time the inline menu opens and sets the page up from scratch every time.
    *
    * @param message - The message containing the iframe url and page title.
    */
   private handleInitInlineMenuIframe(message: InitAutofillInlineMenuElementMessage) {
-    if (this.isInitialized) {
-      return;
-    }
-
     const expectedOrigin = message.extensionOrigin || this.extensionOrigin;
 
     if (!this.isExtensionUrlWithOrigin(message.iframeUrl, expectedOrigin)) {
@@ -99,24 +153,54 @@ export class AutofillInlineMenuContainer {
       return;
     }
 
-    this.defaultIframeAttributes.src = message.iframeUrl;
-    this.defaultIframeAttributes.title = message.pageTitle;
     this.portName = message.portName;
-    this.isInitialized = true;
 
-    this.inlineMenuPageIframe = globalThis.document.createElement("iframe");
-    this.setElementStyles(this.inlineMenuPageIframe, this.iframeStyles, true);
-    for (const [attribute, value] of Object.entries(this.defaultIframeAttributes)) {
-      this.inlineMenuPageIframe.setAttribute(attribute, value);
+    if (this.inlineMenuPageIframe && this.defaultIframeAttributes.src !== message.iframeUrl) {
+      this.inlineMenuPageIframe.removeEventListener(
+        EVENTS.LOAD,
+        this.handleInlineMenuPageIframeLoad,
+      );
+      this.inlineMenuPageIframe.remove();
+      this.inlineMenuPageIframe = null;
     }
-    const handleInlineMenuPageIframeLoad = () => {
-      this.inlineMenuPageIframe.removeEventListener(EVENTS.LOAD, handleInlineMenuPageIframeLoad);
-      this.setupPortMessageListener(message);
-    };
-    this.inlineMenuPageIframe.addEventListener(EVENTS.LOAD, handleInlineMenuPageIframeLoad);
 
-    globalThis.document.body.appendChild(this.inlineMenuPageIframe);
+    const inlineMenuPageIframe =
+      this.inlineMenuPageIframe ?? this.createInlineMenuPageIframe(message.iframeUrl);
+    this.defaultIframeAttributes.title = message.pageTitle;
+    inlineMenuPageIframe.setAttribute("title", message.pageTitle);
+
+    if (!this.inlineMenuPageIframeLoaded) {
+      this.pendingInitMessage = message;
+      return;
+    }
+
+    this.setupPortMessageListener(message);
   }
+
+  /**
+   * Handles the inline menu being closed. The page is told to let go of what it was
+   * showing, and the connection to the background script is dropped until the inline
+   * menu is opened again.
+   *
+   * @param message - The message that was sent by the content script.
+   */
+  private handleResetInlineMenuPage(message: AutofillInlineMenuContainerWindowMessage) {
+    this.pendingInitMessage = null;
+    this.postMessageToInlineMenuPage(message);
+    this.disconnectPort();
+  }
+
+  private disconnectPort() {
+    this.port?.onDisconnect.removeListener(this.handlePortDisconnect);
+    this.port?.disconnect();
+    this.port = null;
+  }
+
+  private handlePortDisconnect = (port: chrome.runtime.Port) => {
+    if (port === this.port) {
+      this.port = null;
+    }
+  };
 
   /**
    * Validates that a URL uses an extension protocol and matches the expected extension origin.
@@ -154,7 +238,10 @@ export class AutofillInlineMenuContainer {
    * @param message - The message containing the port name.
    */
   private setupPortMessageListener = (message: InitAutofillInlineMenuElementMessage) => {
+    // Each time the inline menu opens it gets a connection of its own.
+    this.disconnectPort();
     this.port = chrome.runtime.connect({ name: this.portName });
+    this.port.onDisconnect.addListener(this.handlePortDisconnect);
     const initMessage = { ...message, token: this.token };
     this.postMessageToInlineMenuPageUnsafe(initMessage);
   };
@@ -232,6 +319,11 @@ export class AutofillInlineMenuContainer {
     }
 
     if (this.isMessageFromParentWindow(event)) {
+      if (message.command === "resetAutofillInlineMenuPage") {
+        this.handleResetInlineMenuPage(message);
+        return;
+      }
+
       // messages from parent window are trusted and forwarded to iframe
       this.postMessageToInlineMenuPage(message);
       return;
